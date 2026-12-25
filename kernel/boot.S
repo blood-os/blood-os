@@ -105,7 +105,7 @@ _start:
     mov $pml4, %eax
     mov %eax, %cr3
     mov %cr4, %eax
-    or $0x20, %eax
+    or $0x620, %eax
     mov %eax, %cr4
     mov $0xc0000080, %ecx
     rdmsr
@@ -126,7 +126,7 @@ long_mode_start:
     mov %ax, %ss
     mov $stack_top, %rsp
     and $-16, %rsp
-    /* syscall: kernel CS 0x08/SS 0x10; sysret: user CS 0x28/SS 0x20. */
+    /* syscall entry uses kernel CS 0x08/SS 0x10; returns use explicit IRET frames. */
     xor %edx, %edx
     movabs $0x0018000800000000, %rax
     mov $0xc0000081, %ecx
@@ -188,6 +188,11 @@ pit_handler:
     incq pit_ticks(%rip)
     mov pit_ticks(%rip), %rdi
     call kernel_timer_tick
+    mov %rsp, %rdi
+    call scheduler_preempt
+    mov $0x20, %al
+    mov $0x20, %dx
+    out %al, %dx
     pop %r15
     pop %r14
     pop %r13
@@ -203,9 +208,6 @@ pit_handler:
     pop %rcx
     pop %rbx
     pop %rax
-    mov $0x20, %al
-    mov $0x20, %dx
-    out %al, %dx
     iretq
 .size pit_handler, .-pit_handler
 
@@ -230,6 +232,7 @@ k_enter_user:
 syscall_entry:
     mov %rsp, user_rsp(%rip)
     lea stack_top(%rip), %rsp
+    sub $40, %rsp
     push %rax
     push %rbx
     push %rcx
@@ -251,8 +254,24 @@ syscall_entry:
     mov 72(%rbp), %rsi
     mov 80(%rbp), %rdx
     mov 88(%rbp), %rcx
+    mov 112(%rbp), %r12
     call kernel_syscall
     mov %rax, 112(%rbp)
+    mov %r12, %rax
+    cmp $60, %rax
+    je .Lsyscall_exit
+    cmp $231, %rax
+    je .Lsyscall_exit
+    /* SYSRET selector derivation is not reliable on the bring-up QEMU. Build the same
+     * privilege-changing frame used by the scheduler and return through IRET. */
+    mov 96(%rbp), %rax
+    mov %rax, 120(%rbp)
+    movq $0x2b, 128(%rbp)
+    mov 32(%rbp), %rax
+    mov %rax, 136(%rbp)
+    mov user_rsp(%rip), %rax
+    mov %rax, 144(%rbp)
+    movq $0x23, 152(%rbp)
     pop %r15
     pop %r14
     pop %r13
@@ -268,8 +287,14 @@ syscall_entry:
     pop %rcx
     pop %rbx
     pop %rax
-    mov user_rsp(%rip), %rsp
-    sysretq
+    iretq
+.Lsyscall_exit:
+    mov %rbp, %rdi
+    call scheduler_exit
+    cli
+.Lsyscall_exit_halt:
+    hlt
+    jmp .Lsyscall_exit_halt
 .size syscall_entry, .-syscall_entry
 
 .section .data

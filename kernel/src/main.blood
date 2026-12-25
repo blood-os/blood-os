@@ -10,6 +10,7 @@ extern service Hal {
     fn trigger_de() = "k_trigger_de"
     fn trigger_pf() = "k_trigger_pf"
     fn pit_init() = "k_pit_init"
+    fn set_fs_base(addr: u64) = "k_set_fs_base"
 }
 
 /// Linux x86-64 syscall numbers used by the first userspace ABI. The dispatcher deliberately
@@ -19,10 +20,18 @@ extern service Hal {
         // write(fd, buf, count)
         return Hal.serial_write_ptr(arg0, arg1, arg2)
     }
-    if number == 60u64 {
-        // exit(status)
-        Hal.halt(arg0)
+    if number == 60u64 || number == 231u64 {
+        // The assembly syscall epilogue retires the current task and activates another one.
         return 0u64
+    }
+    if number == 158u64 && arg0 == 0x1002u64 {
+        // arch_prctl(ARCH_SET_FS, base), required by musl TLS setup.
+        Hal.set_fs_base(arg1)
+        return 0u64
+    }
+    if number == 218u64 {
+        // set_tid_address: one single-threaded task has TID 1 in this bring-up.
+        return 1u64
     }
     0xffffffffffffffffu64 // -ENOSYS
 }
@@ -33,7 +42,7 @@ extern service Hal {
     Hal.serial_write(1u64, banner, banner.len)
 
     let reserved = Mem.kernel_end()
-    let reserved = if reserved < 0x600000u64 { 0x600000u64 } else { reserved }
+    let reserved = if reserved < 0x3000000u64 { 0x3000000u64 } else { reserved }
     let pmm = Pmm.new(Mem.memory_size(), reserved)
     let initial_free = pmm.free_count()
     let allocated = pmm.alloc_page()

@@ -297,6 +297,17 @@ k_mem_write64:
     ret
 .size k_mem_write64, .-k_mem_write64
 
+.global k_set_fs_base
+.type k_set_fs_base, @function
+k_set_fs_base:
+    mov %rdi, %rax
+    mov %rdi, %rdx
+    shr $32, %rdx
+    mov $0xc0000100, %ecx
+    wrmsr
+    ret
+.size k_set_fs_base, .-k_set_fs_base
+
 .global k_cr3_write
 .type k_cr3_write, @function
 k_cr3_write:

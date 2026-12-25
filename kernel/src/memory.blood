@@ -17,7 +17,12 @@ extern service Mem {
     fn invlpg(addr: u64) = "k_invlpg"
     fn user_image_start() -> u64 = "k_user_image_start"
     fn user_image_end() -> u64 = "k_user_image_end"
+    fn musl_image0_start() -> u64 = "k_musl_image0_start"
+    fn musl_image0_end() -> u64 = "k_musl_image0_end"
+    fn musl_image1_start() -> u64 = "k_musl_image1_start"
+    fn musl_image1_end() -> u64 = "k_musl_image1_end"
     fn enter_user(entry: u64, stack: u64) = "k_enter_user"
+    fn scheduler_start(entry0: u64, stack0: u64, cr3_0: u64, entry1: u64, stack1: u64, cr3_1: u64) = "k_scheduler_start"
 }
 
 pub const PMM_PAGE_BYTES: u64 = 4096
@@ -109,6 +114,31 @@ pub struct Vmm {
 pub fn Vmm.new() -> Vmm needs { Mem } {
     Vmm { pml4: Mem.pml4_addr(), pdpt: Mem.pdpt_addr(), pd: Mem.pd_addr(), pt: 0u64 }
 }
+
+/// Clone the boot's supervisor identity mappings into a fresh task address space. User mappings
+/// are added afterwards, so one task cannot access another task's user pages through CR3.
+pub fn Vmm.new_isolated(mut pmm: Pmm) -> Vmm needs { Mem } {
+    let pml4 = pmm.alloc_page()
+    let pdpt = pmm.alloc_page()
+    let pd = pmm.alloc_page()
+    if pml4 == 0u64 || pdpt == 0u64 || pd == 0u64 {
+        return Vmm { pml4: 0u64, pdpt: 0u64, pd: 0u64, pt: 0u64 }
+    }
+    Mem.zero(pml4, PMM_PAGE_BYTES)
+    Mem.zero(pdpt, PMM_PAGE_BYTES)
+    Mem.zero(pd, PMM_PAGE_BYTES)
+    Mem.write64(pml4, (pdpt & VMM_ADDR_MASK) | 3u64)
+    Mem.write64(pdpt, (pd & VMM_ADDR_MASK) | 3u64)
+    let boot_pd = Mem.pd_addr()
+    for i in 0..512u64 {
+        let entry = Mem.read64(boot_pd + i * 8u64)
+        Mem.write64(pd + i * 8u64, entry)
+    }
+    Vmm { pml4, pdpt, pd, pt: 0u64 }
+}
+
+pub fn Vmm.is_valid(v: Vmm) -> bool { v.pml4 != 0u64 }
+pub fn Vmm.cr3(v: Vmm) -> u64 { v.pml4 }
 
 /// Map `virtual` to `physical` with 4 KiB granularity. The boot PD uses 2 MiB pages; replacing
 /// one with a PT preserves identity mappings for the rest of that 2 MiB region.
