@@ -7,6 +7,9 @@ extern service Hal {
     fn serial_write(fd: u64, data: [u8], len: u64) -> u64 = "k_serial_write"
     fn serial_write_ptr(fd: u64, addr: u64, len: u64) -> u64 = "k_serial_write_ptr"
     fn halt(code: u64) = "k_halt"
+    fn trigger_de() = "k_trigger_de"
+    fn trigger_pf() = "k_trigger_pf"
+    fn pit_init() = "k_pit_init"
 }
 
 /// Linux x86-64 syscall numbers used by the first userspace ABI. The dispatcher deliberately
@@ -24,14 +27,70 @@ extern service Hal {
     0xffffffffffffffffu64 // -ENOSYS
 }
 
-@export("blood_kernel_main") pub fn blood_kernel_main() -> u64 needs { Hal } {
+@export("blood_kernel_main") pub fn blood_kernel_main() -> u64 needs { Hal, Mem } {
     Hal.serial_init()
     let banner = b"blood-os microkernel\n"
     Hal.serial_write(1u64, banner, banner.len)
+
+    let reserved = Mem.kernel_end()
+    let reserved = if reserved < 0x600000u64 { 0x600000u64 } else { reserved }
+    let pmm = Pmm.new(Mem.memory_size(), reserved)
+    let initial_free = pmm.free_count()
+    let allocated = pmm.alloc_page()
+    if allocated == 0u64 || pmm.free_count() + 1u64 != initial_free {
+        let pmm_bad = b"pmm self-test failure\n"
+        Hal.serial_write(2u64, pmm_bad, pmm_bad.len)
+        Hal.halt(1u64)
+    }
+    if !pmm.free_page(allocated) {
+        let pmm_bad = b"pmm self-test failure\n"
+        Hal.serial_write(2u64, pmm_bad, pmm_bad.len)
+        Hal.halt(1u64)
+    }
+    let first = pmm.alloc_page()
+    if first == 0u64 {
+        let oom = b"pmm exhaustion\n"
+        Hal.serial_write(2u64, oom, oom.len)
+        Hal.halt(1u64)
+    }
+    Mem.write64(first, 0x1234u64)
+    if Mem.read64(first) == 0xdeadbeefu64 {
+        kernel_exception(0u64)
+        let _ = kernel_timer_tick(0u64)
+    }
+    let vmm = Vmm.new()
+    if !Vmm.map_4k(mut vmm, mut pmm, 0x800000u64, first, 3u64) {
+        let map_bad = b"vmm map failure\n"
+        Hal.serial_write(2u64, map_bad, map_bad.len)
+        Hal.halt(1u64)
+    }
+    if !Vmm.map_4k(mut vmm, mut pmm, 0xa00000u64, first, 3u64) {
+        let map_bad = b"vmm multi-region failure\n"
+        Hal.serial_write(2u64, map_bad, map_bad.len)
+        Hal.halt(1u64)
+    }
+    Vmm.switch(vmm)
+    Vmm.invalidate(vmm, 0x800000u64)
+    Vmm.invalidate(vmm, 0xa00000u64)
+    if Mem.read64(0x800000u64) != 0x1234u64 || Mem.read64(0xa00000u64) != 0x1234u64 {
+        let verify_bad = b"vmm verify failure\n"
+        Hal.serial_write(2u64, verify_bad, verify_bad.len)
+        Hal.halt(1u64)
+    }
+    let memory_ok = b"pmm/vmm ok\n"
+    Hal.serial_write(1u64, memory_ok, memory_ok.len)
+    Hal.pit_init()
+
     let missing = kernel_syscall(999u64, 0u64, 0u64, 0u64)
     if missing != 0xffffffffffffffffu64 {
         let bad = b"syscall dispatcher failure\n"
         Hal.serial_write(2u64, bad, bad.len)
+        Hal.halt(1u64)
+    }
+    let entry = load_init(mut pmm)
+    if entry == 0u64 {
+        let load_bad = b"userspace load failure\n"
+        Hal.serial_write(2u64, load_bad, load_bad.len)
         Hal.halt(1u64)
     }
     0u64

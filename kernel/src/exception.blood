@@ -1,0 +1,37 @@
+namespace kernel;
+
+priv const DECIMAL_DIGITS: [u8; 10] = [48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8]
+
+/// Exception frames produced by boot.S contain `[vector, error, rip, cs, rflags, ...]`.
+/// The handler prints the vector and error in decimal, then halts for this bring-up stage.
+priv fn write_decimal(value: u64) -> u64 needs { Hal } {
+    let digits: [u8; 20] = [0u8; 20]
+    let index = 20u64
+    let n = value
+    while n > 0u64 {
+        index -= 1u64
+        digits[index] = DECIMAL_DIGITS[n % 10u64]
+        n = n / 10u64
+    }
+    if index == 20u64 {
+        let zero = b"0"
+        Hal.serial_write(2u64, zero, zero.len)
+    } else {
+        Hal.serial_write(2u64, digits[index..20u64], 20u64 - index)
+    }
+}
+
+@export("kernel_exception") pub fn kernel_exception(frame: u64) -> u64 needs { Hal, Mem } {
+    let vector = Mem.read64(frame)
+    let error = Mem.read64(frame + 8u64)
+    let label = b"exception: "
+    Hal.serial_write(2u64, label, label.len)
+    let _ = write_decimal(vector)
+    let separator = b": "
+    Hal.serial_write(2u64, separator, separator.len)
+    let _ = write_decimal(error)
+    let newline = b"\n"
+    Hal.serial_write(2u64, newline, newline.len)
+    Hal.halt(1u64)
+    1u64
+}

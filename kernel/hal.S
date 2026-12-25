@@ -247,4 +247,134 @@ heap:
 heap_used:
     .quad 0
 
+.text
+.global k_memory_size
+.type k_memory_size, @function
+k_memory_size:
+    mov memory_size(%rip), %eax
+    ret
+.size k_memory_size, .-k_memory_size
+
+.global k_kernel_end
+.type k_kernel_end, @function
+k_kernel_end:
+    lea _bss_end(%rip), %rax
+    ret
+.size k_kernel_end, .-k_kernel_end
+
+.global k_pml4_addr
+.type k_pml4_addr, @function
+k_pml4_addr:
+    lea pml4(%rip), %rax
+    ret
+.size k_pml4_addr, .-k_pml4_addr
+
+.global k_pdpt_addr
+.type k_pdpt_addr, @function
+k_pdpt_addr:
+    lea pdpt(%rip), %rax
+    ret
+.size k_pdpt_addr, .-k_pdpt_addr
+
+.global k_pd_addr
+.type k_pd_addr, @function
+k_pd_addr:
+    lea pd(%rip), %rax
+    ret
+.size k_pd_addr, .-k_pd_addr
+
+.global k_mem_read64
+.type k_mem_read64, @function
+k_mem_read64:
+    mov (%rdi), %rax
+    ret
+.size k_mem_read64, .-k_mem_read64
+
+.global k_mem_write64
+.type k_mem_write64, @function
+k_mem_write64:
+    mov %rsi, (%rdi)
+    ret
+.size k_mem_write64, .-k_mem_write64
+
+.global k_cr3_write
+.type k_cr3_write, @function
+k_cr3_write:
+    mov %rdi, %cr3
+    ret
+.size k_cr3_write, .-k_cr3_write
+
+.global k_invlpg
+.type k_invlpg, @function
+k_invlpg:
+    invlpg (%rdi)
+    ret
+.size k_invlpg, .-k_invlpg
+
+.global k_pit_init
+.type k_pit_init, @function
+k_pit_init:
+    /* Remap master PIC IRQs to IDT vectors 32..47; unmask only IRQ0. */
+    mov $0x20, %dx
+    mov $0x11, %al
+    out %al, %dx
+    mov $0x21, %dx
+    mov $0x20, %al
+    out %al, %dx
+    mov $0x04, %al
+    out %al, %dx
+    mov $0x01, %al
+    out %al, %dx
+    mov $0xfe, %al
+    out %al, %dx
+    mov $0x43, %dx
+    mov $0x36, %al
+    out %al, %dx
+    mov $0x40, %dx
+    mov $11931, %ax
+    out %al, %dx
+    mov %ah, %al
+    out %al, %dx
+    sti
+    ret
+.size k_pit_init, .-k_pit_init
+
+.global k_mem_copy
+.type k_mem_copy, @function
+k_mem_copy:
+    mov %rdi, %r8
+    mov %rdx, %rcx
+    rep movsb
+    mov %r8, %rax
+    ret
+.size k_mem_copy, .-k_mem_copy
+
+.global k_mem_zero
+.type k_mem_zero, @function
+k_mem_zero:
+    mov %rdi, %r8
+    mov %rsi, %rcx
+    xor %eax, %eax
+    rep stosb
+    mov %r8, %rax
+    ret
+.size k_mem_zero, .-k_mem_zero
+
+.global k_trigger_de
+.type k_trigger_de, @function
+k_trigger_de:
+    xor %edx, %edx
+    mov $1, %eax
+    div %edx
+    ret
+.size k_trigger_de, .-k_trigger_de
+
+.global k_trigger_pf
+.type k_trigger_pf, @function
+k_trigger_pf:
+    movabs $0x100000000, %rax
+    mov (%rax), %rax
+    ret
+.size k_trigger_pf, .-k_trigger_pf
+
 .section .note.GNU-stack,"",@progbits

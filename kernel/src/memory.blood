@@ -1,0 +1,171 @@
+namespace kernel;
+
+/// Raw memory and CPU page-table operations are the only platform services used by the memory
+/// managers. Everything below this boundary is Blood: page ownership, bitmap state and mapping
+/// policy stay in the kernel.
+extern service Mem {
+    fn memory_size() -> u64 = "k_memory_size"
+    fn kernel_end() -> u64 = "k_kernel_end"
+    fn pml4_addr() -> u64 = "k_pml4_addr"
+    fn pdpt_addr() -> u64 = "k_pdpt_addr"
+    fn pd_addr() -> u64 = "k_pd_addr"
+    fn read64(addr: u64) -> u64 = "k_mem_read64"
+    fn write64(addr: u64, value: u64) = "k_mem_write64"
+    fn copy(dst: u64, src: u64, len: u64) = "k_mem_copy"
+    fn zero(dst: u64, len: u64) = "k_mem_zero"
+    fn cr3_write(addr: u64) = "k_cr3_write"
+    fn invlpg(addr: u64) = "k_invlpg"
+    fn user_image_start() -> u64 = "k_user_image_start"
+    fn user_image_end() -> u64 = "k_user_image_end"
+    fn enter_user(entry: u64, stack: u64) = "k_enter_user"
+}
+
+pub const PMM_PAGE_BYTES: u64 = 4096
+pub const PMM_MAX_PAGES: u64 = 32768
+priv const PMM_BITS: [u8; 8] = [1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8]
+priv const VMM_ADDR_MASK: u64 = 0x000ffffffffff000
+
+/// A bitmap PMM for the first 128 MiB. One bit per 4 KiB page: set means free. The caller owns
+/// the state, so initialization and allocation are deterministic and testable on the host.
+pub struct Pmm {
+    priv bitmap: [u8; 4096]
+    priv page_count: u64
+    priv reserved_pages: u64
+    priv free_pages: u64
+    priv next_hint: u64
+}
+
+priv fn Pmm.set_free(mut p: Pmm, page: u64, free: bool) {
+    let byte = page / 8u64
+    let mask = PMM_BITS[page % 8u64]
+    if free {
+        p.bitmap[byte] = p.bitmap[byte] | mask
+    } else {
+        p.bitmap[byte] = p.bitmap[byte] & (mask ^ 0xffu8)
+    }
+}
+
+pub fn Pmm.is_free(p: Pmm, page: u64) -> bool {
+    if page >= p.page_count { return false }
+    (p.bitmap[page / 8u64] & PMM_BITS[page % 8u64]) != 0u8
+}
+
+pub fn Pmm.new(total_bytes: u64, reserved_bytes: u64) -> Pmm {
+    let pages = total_bytes / PMM_PAGE_BYTES
+    let page_count = if pages > PMM_MAX_PAGES { PMM_MAX_PAGES } else { pages }
+    let requested_reserved = (reserved_bytes + PMM_PAGE_BYTES - 1u64) / PMM_PAGE_BYTES
+    let reserved = if requested_reserved > page_count { page_count } else { requested_reserved }
+    let p = Pmm {
+        bitmap: [0xffu8; 4096],
+        page_count,
+        reserved_pages: reserved,
+        free_pages: page_count - reserved,
+        next_hint: reserved,
+    }
+    for page in 0..reserved { p.set_free(page, false) }
+    p
+}
+
+pub fn Pmm.free_count(p: Pmm) -> u64 { p.free_pages }
+
+/// Allocate one physical page, returning its address or zero on exhaustion. Page zero is never
+/// returned because the kernel reserves the low memory containing its image and boot tables.
+pub fn Pmm.alloc_page(mut p: Pmm) -> u64 {
+    let page = p.next_hint
+    while page < p.page_count {
+        if p.is_free(page) {
+            p.set_free(page, false)
+            p.free_pages -= 1u64
+            p.next_hint = page + 1u64
+            return page * PMM_PAGE_BYTES
+        }
+        page += 1u64
+    }
+    0u64
+}
+
+/// Return a page to the PMM. Misaligned, out-of-range, reserved and double frees are rejected.
+pub fn Pmm.free_page(mut p: Pmm, addr: u64) -> bool {
+    if addr % PMM_PAGE_BYTES != 0u64 { return false }
+    let page = addr / PMM_PAGE_BYTES
+    if page < p.reserved_pages || page >= p.page_count { return false }
+    if p.is_free(page) { return false }
+    p.set_free(page, true)
+    p.free_pages += 1u64
+    if page < p.next_hint { p.next_hint = page }
+    true
+}
+
+/// The boot page tables plus any PTs allocated for 4 KiB mappings. Each PD entry is inspected so
+/// mappings in separate 2 MiB regions retain their own page tables.
+@derive(Copy)
+pub struct Vmm {
+    priv pml4: u64
+    priv pdpt: u64
+    priv pd: u64
+    priv pt: u64
+}
+
+pub fn Vmm.new() -> Vmm needs { Mem } {
+    Vmm { pml4: Mem.pml4_addr(), pdpt: Mem.pdpt_addr(), pd: Mem.pd_addr(), pt: 0u64 }
+}
+
+/// Map `virtual` to `physical` with 4 KiB granularity. The boot PD uses 2 MiB pages; replacing
+/// one with a PT preserves identity mappings for the rest of that 2 MiB region.
+pub fn Vmm.map_4k(mut v: Vmm, mut pmm: Pmm, virtual: u64, physical: u64, flags: u64) -> bool needs { Mem } {
+    let pml4_index = (virtual >> 39u64) & 511u64
+    let pdpt_index = (virtual >> 30u64) & 511u64
+    let pd_index = (virtual >> 21u64) & 511u64
+    let pt_index = (virtual >> 12u64) & 511u64
+    let pml4_entry = Mem.read64(v.pml4 + pml4_index * 8u64)
+    if pml4_entry & 1u64 == 0u64 { return false }
+    let pdpt = pml4_entry & VMM_ADDR_MASK
+    let pdpt_entry = Mem.read64(pdpt + pdpt_index * 8u64)
+    if pdpt_entry & 1u64 == 0u64 { return false }
+    let pd = pdpt_entry & VMM_ADDR_MASK
+    let pd_entry = Mem.read64(pd + pd_index * 8u64)
+    let pt = pd_entry & VMM_ADDR_MASK
+    if pd_entry & 0x80u64 != 0u64 || pd_entry & 1u64 == 0u64 || pt == 0u64 {
+        pt = pmm.alloc_page()
+        if pt == 0u64 { return false }
+        if pd_entry & 0x80u64 != 0u64 {
+            for i in 0..512u64 {
+                let entry = ((pd_index * 512u64 + i) * PMM_PAGE_BYTES) | 3u64
+                Mem.write64(pt + i * 8u64, entry)
+            }
+        }
+        Mem.write64(pd + pd_index * 8u64, pt | 3u64)
+    }
+    if flags & 4u64 != 0u64 {
+        Mem.write64(v.pml4 + pml4_index * 8u64, pml4_entry | 4u64)
+        Mem.write64(pdpt + pdpt_index * 8u64, pdpt_entry | 4u64)
+        let current_pd = Mem.read64(pd + pd_index * 8u64)
+        Mem.write64(pd + pd_index * 8u64, current_pd | 4u64)
+    }
+    v.pt = pt
+    Mem.write64(pt + pt_index * 8u64, (physical & VMM_ADDR_MASK) | flags)
+    true
+}
+
+/// Translate through the current tables, including the boot's 2 MiB identity pages.
+pub fn Vmm.translate(v: Vmm, virtual: u64) -> u64 needs { Mem } {
+    let pml4_index = (virtual >> 39u64) & 511u64
+    let pdpt_index = (virtual >> 30u64) & 511u64
+    let pd_index = (virtual >> 21u64) & 511u64
+    let pt_index = (virtual >> 12u64) & 511u64
+    let pml4_entry = Mem.read64(v.pml4 + pml4_index * 8u64)
+    if pml4_entry & 1u64 == 0u64 { return 0u64 }
+    let pdpt_entry = Mem.read64((pml4_entry & VMM_ADDR_MASK) + pdpt_index * 8u64)
+    if pdpt_entry & 1u64 == 0u64 { return 0u64 }
+    let pd_entry = Mem.read64((pdpt_entry & VMM_ADDR_MASK) + pd_index * 8u64)
+    if pd_entry & 1u64 == 0u64 { return 0u64 }
+    if pd_entry & 0x80u64 != 0u64 {
+        return (pd_entry & 0x000fffffe00000u64) + (virtual & 0x1fffffu64)
+    }
+    let pt_entry = Mem.read64((pd_entry & VMM_ADDR_MASK) + pt_index * 8u64)
+    if pt_entry & 1u64 == 0u64 { return 0u64 }
+    (pt_entry & VMM_ADDR_MASK) + (virtual & 0xfffu64)
+}
+
+pub fn Vmm.switch(v: Vmm) needs { Mem } { Mem.cr3_write(v.pml4) }
+pub fn Vmm.invalidate(v: Vmm, virtual: u64) needs { Mem } { Mem.invlpg(virtual) }

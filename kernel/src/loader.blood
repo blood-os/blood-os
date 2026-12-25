@@ -1,0 +1,48 @@
+namespace kernel;
+
+priv fn elf64_u64(image: u64, offset: u64) -> u64 needs { Mem } { Mem.read64(image + offset) }
+
+/// Load the embedded ELF64 init image at its linked addresses, map its pages for CPL 3, allocate
+/// a four-page user stack, and enter it. Returns zero on a malformed image or mapping failure.
+pub fn load_init(mut pmm: Pmm) -> u64 needs { Mem } {
+    let image = Mem.user_image_start()
+    let image_end = Mem.user_image_end()
+    if image_end - image < 64u64 { return 0u64 }
+    if elf64_u64(image, 0u64) & 0xffffffffu64 != 0x464c457fu64 { return 0u64 }
+    if (elf64_u64(image, 4u64) & 0xffu64) != 2u64 { return 0u64 }
+    if (elf64_u64(image, 18u64) & 0xffffu64) != 62u64 { return 0u64 }
+    let entry = elf64_u64(image, 24u64)
+    let phoff = elf64_u64(image, 32u64)
+    let phentsize = elf64_u64(image, 54u64) & 0xffffu64
+    let phnum = elf64_u64(image, 56u64) & 0xffffu64
+    if phentsize < 56u64 { return 0u64 }
+    let vmm = Vmm.new()
+    for i in 0..phnum {
+        let ph = image + phoff + i * phentsize
+        if ph + 56u64 > image_end { return 0u64 }
+        let kind = elf64_u64(image, phoff + i * phentsize) & 0xffffffffu64
+        if kind == 1u64 {
+            let offset = elf64_u64(image, phoff + i * phentsize + 8u64)
+            let vaddr = elf64_u64(image, phoff + i * phentsize + 16u64)
+            let filesz = elf64_u64(image, phoff + i * phentsize + 32u64)
+            let memsz = elf64_u64(image, phoff + i * phentsize + 40u64)
+            if filesz > memsz || image + offset + filesz > image_end { return 0u64 }
+            Mem.copy(vaddr, image + offset, filesz)
+            Mem.zero(vaddr + filesz, memsz - filesz)
+            let page = vaddr & 0xfffffffffffff000u64
+            let page_end = (vaddr + memsz + 4095u64) & 0xfffffffffffff000u64
+            while page < page_end {
+                if !Vmm.map_4k(mut vmm, mut pmm, page, page, 7u64) { return 0u64 }
+                page += PMM_PAGE_BYTES
+            }
+        }
+    }
+    for i in 0..4u64 {
+        let page = pmm.alloc_page()
+        if page == 0u64 { return 0u64 }
+        if !Vmm.map_4k(mut vmm, mut pmm, 0x500000u64 + i * PMM_PAGE_BYTES, page, 7u64) { return 0u64 }
+    }
+    Vmm.switch(vmm)
+    Mem.enter_user(entry, 0x504000u64)
+    entry
+}

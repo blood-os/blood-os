@@ -1,0 +1,11 @@
+namespace kernel;
+
+/// The PIT handler calls this hook with the monotonically increasing tick count. Scheduling and
+/// preemption policy will use the same hook; the initial bring-up just makes timer progress visible.
+@export("kernel_timer_tick") pub fn kernel_timer_tick(ticks: u64) -> u64 needs { Hal } {
+    if ticks % 100u64 == 0u64 {
+        let message = b"tick\n"
+        Hal.serial_write(1u64, message, message.len)
+    }
+    ticks
+}

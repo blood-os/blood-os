@@ -1,0 +1,23 @@
+namespace kernel;
+
+test "pmm allocates and frees pages without reusing reserved memory" {
+    let p = Pmm.new(16u64 * PMM_PAGE_BYTES, 2u64 * PMM_PAGE_BYTES)
+    assert p.free_count() == 14u64
+    let first = p.alloc_page()
+    assert first == 2u64 * PMM_PAGE_BYTES
+    assert p.free_count() == 13u64
+    assert p.free_page(first)
+    assert p.free_count() == 14u64
+    assert !p.free_page(first)
+    assert !p.free_page(0u64)
+    let reused = p.alloc_page()
+    assert reused == first
+    assert p.free_count() == 13u64
+}
+
+test "pmm reports exhaustion without wrapping into reserved pages" {
+    let p = Pmm.new(3u64 * PMM_PAGE_BYTES, 2u64 * PMM_PAGE_BYTES)
+    assert p.alloc_page() == 2u64 * PMM_PAGE_BYTES
+    assert p.alloc_page() == 0u64
+    assert p.free_count() == 0u64
+}

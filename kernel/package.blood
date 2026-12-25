@@ -3,9 +3,9 @@ Package {
     entry: "kernel.main"
     src: "src"
     ffi: Ffi {
-        symbols: ["k_*", "blood_kernel_main", "kernel_syscall"]
+        symbols: ["k_*", "blood_kernel_main", "kernel_syscall", "kernel_exception", "kernel_timer_tick"]
         none: Link {
-            c_sources: ["hal.S", "boot.S"]
+            c_sources: ["hal.S", "boot.S", "user_image.S"]
             ld_flags: ["-Wl,-T,kernel.ld", "-Wl,-e,_start"]
         }
     }
