@@ -1,0 +1,40 @@
+namespace kernel;
+
+/// The small x86 platform layer. Blood owns the kernel policy and syscall semantics; C is limited
+/// to port I/O, the boot stack and the freestanding runtime shims needed by the interim runtime.
+extern service Hal {
+    fn serial_init() = "k_serial_init"
+    fn serial_write(fd: u64, data: [u8], len: u64) -> u64 = "k_serial_write"
+    fn serial_write_ptr(fd: u64, addr: u64, len: u64) -> u64 = "k_serial_write_ptr"
+    fn halt(code: u64) = "k_halt"
+}
+
+/// Linux x86-64 syscall numbers used by the first userspace ABI. The dispatcher deliberately
+/// lives in Blood so syscall policy and error values are testable without the platform layer.
+@export("kernel_syscall") pub fn kernel_syscall(number: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 needs { Hal } {
+    if number == 1u64 {
+        // write(fd, buf, count)
+        return Hal.serial_write_ptr(arg0, arg1, arg2)
+    }
+    if number == 60u64 {
+        // exit(status)
+        Hal.halt(arg0)
+        return 0u64
+    }
+    0xffffffffffffffffu64 // -ENOSYS
+}
+
+@export("blood_kernel_main") pub fn blood_kernel_main() -> u64 needs { Hal } {
+    Hal.serial_init()
+    let banner = b"blood-os microkernel\n"
+    Hal.serial_write(1u64, banner, banner.len)
+    let missing = kernel_syscall(999u64, 0u64, 0u64, 0u64)
+    if missing != 0xffffffffffffffffu64 {
+        let bad = b"syscall dispatcher failure\n"
+        Hal.serial_write(2u64, bad, bad.len)
+        Hal.halt(1u64)
+    }
+    0u64
+}
+
+pub fn main() -> u8 { 0 }

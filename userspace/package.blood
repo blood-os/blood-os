@@ -1,0 +1,6 @@
+Package {
+    name: "userspace"
+    entry: "userspace.main"
+    src: "src"
+    ffi: Ffi { symbols: ["user_*", "user_main"] }
+}

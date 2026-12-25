@@ -1,0 +1,12 @@
+Package {
+    name: "kernel"
+    entry: "kernel.main"
+    src: "src"
+    ffi: Ffi {
+        symbols: ["k_*", "blood_kernel_main", "kernel_syscall"]
+        none: Link {
+            c_sources: ["hal.S", "boot.S"]
+            ld_flags: ["-Wl,-T,kernel.ld", "-Wl,-e,_start"]
+        }
+    }
+}
