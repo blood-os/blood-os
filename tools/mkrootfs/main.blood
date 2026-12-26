@@ -1,0 +1,610 @@
+namespace mkrootfs;
+
+/// Host builder: streams a stage3 tar.xz through the Blood tar/xz packages and writes an ext2
+/// image using the same ext2 format module that the kernel links.
+pub struct Entry {
+    pub path: str
+    pub kind: u8       // 0 regular/device, 1 directory, 2 symlink, 3 hardlink
+    pub mode: u64
+    pub mtime: u64
+    pub size: u64
+    pub tar_at: u64   // absolute offset in the uncompressed tar stream
+    pub link: str
+}
+
+pub struct Tree {
+    pub entries: Vec<Entry>
+    pub by_path: Map<str, u64>
+    pub last_index: u64
+}
+
+priv const BLOCK_SIZE: u64 = 4096u64
+priv const INODE_SIZE: u64 = 256u64
+priv const ROOT_INO: u64 = 2u64
+
+priv fn empty_str() -> str { "" }
+
+pub fn main() fails { std.sys.IoError, std.Malformed, std.compress.xz.Error, std.compress.tar.Error } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 3 {
+            std.sys.Stdio.write_err_bytes("usage: mkrootfs <stage3.tar.xz> <out.ext2> <tar-temp>\n")?
+            return
+        }
+        let input_path = args[0].clone()
+        let output_path = args[1].clone()
+        let tar_path = args[2].clone()
+
+        let input = std.sys.Fs.read(input_path)?
+        std.sys.Stdio.write_err_bytes("mkrootfs: read ${input.len()} bytes\n")?
+        // Stream-decompress to a temp tar file so file payloads can be paged in later.
+        let tariff = std.sys.Fs.open(tar_path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close_quiet(move tariff)
+        let dec = std.compress.xz.StreamDecoder.new(std.compress.xz.Options {
+            max_out: 4u64 * 1024u64 * 1024u64 * 1024u64,
+            max_dict: 256u64 * 1024u64 * 1024u64,
+            max_blocks: 1000000u64,
+        })
+        let tar_len = stream_xz_to_fd(mut dec, input, tariff)?
+        std.sys.Stdio.write_err_bytes("mkrootfs: tar ${tar_len} bytes\n")?
+
+        let tree: Tree = try { scan_tar(tar_path, tar_len)? } catch {
+            std.compress.tar.Error.Truncated { at } => {
+                std.sys.Stdio.write_err_bytes("mkrootfs: tar truncated at ${at}\n")?
+                fail std.compress.tar.Error.Truncated { at }
+            }
+            std.compress.tar.Error.BadMagic { at } => {
+                std.sys.Stdio.write_err_bytes("mkrootfs: tar bad magic at ${at}\n")?
+                fail std.compress.tar.Error.BadMagic { at }
+            }
+            std.compress.tar.Error.UnsupportedType { at, flag } => {
+                std.sys.Stdio.write_err_bytes("mkrootfs: tar unsupported type ${flag} at ${at}\n")?
+                fail std.compress.tar.Error.UnsupportedType { at, flag }
+            }
+            std.compress.tar.Error.PathRejected { at, fault } => {
+                std.sys.Stdio.write_err_bytes("mkrootfs: tar path rejected at ${at} fault=${fault}\n")?
+                fail std.compress.tar.Error.PathRejected { at, fault }
+            }
+            std.compress.tar.Error.LinkRejected { at, fault } => {
+                std.sys.Stdio.write_err_bytes("mkrootfs: tar link rejected at ${at} fault=${fault}\n")?
+                fail std.compress.tar.Error.LinkRejected { at, fault }
+            }
+            std.compress.tar.Error.TooLarge { at, what, len, cap } => {
+                std.sys.Stdio.write_err_bytes("mkrootfs: tar too large at ${at} what=${what} len=${len} cap=${cap}\n")?
+                fail std.compress.tar.Error.TooLarge { at, what, len, cap }
+            }
+            std.compress.tar.Error.Checksum { at } => {
+                std.sys.Stdio.write_err_bytes("mkrootfs: tar checksum at ${at}\n")?
+                fail std.compress.tar.Error.Checksum { at }
+            }
+            std.compress.tar.Error.BadNumber { at, field } => {
+                std.sys.Stdio.write_err_bytes("mkrootfs: tar bad number at ${at} field=${field}\n")?
+                fail std.compress.tar.Error.BadNumber { at, field }
+            }
+            std.compress.tar.Error.NumberOverflow { at, field } => {
+                std.sys.Stdio.write_err_bytes("mkrootfs: tar overflow at ${at} field=${field}\n")?
+                fail std.compress.tar.Error.NumberOverflow { at, field }
+            }
+            std.compress.tar.Error.EntryOverrun { declared, written } => {
+                std.sys.Stdio.write_err_bytes("mkrootfs: tar overrun ${written}/${declared}\n")?
+                fail std.compress.tar.Error.EntryOverrun { declared, written }
+            }
+            std.compress.tar.Error.EntryUnderrun { declared, written } => {
+                std.sys.Stdio.write_err_bytes("mkrootfs: tar underrun ${written}/${declared}\n")?
+                fail std.compress.tar.Error.EntryUnderrun { declared, written }
+            }
+            std.compress.tar.Error.PaxMalformed { at } => {
+                std.sys.Stdio.write_err_bytes("mkrootfs: tar pax malformed at ${at}\n")?
+                fail std.compress.tar.Error.PaxMalformed { at }
+            }
+            std.compress.tar.Error.WrongState { at } => {
+                std.sys.Stdio.write_err_bytes("mkrootfs: tar wrong state at ${at}\n")?
+                fail std.compress.tar.Error.WrongState { at }
+            }
+            e => fail e
+        }
+        std.sys.Stdio.write_err_bytes("mkrootfs: entries ${tree.entries.len()}\n")?
+
+        write_ext2(tree, tar_path, output_path)?
+        std.sys.Stdio.write_err_bytes("mkrootfs: wrote ${output_path}\n")?
+    }
+}
+
+priv fn stream_xz_to_fd(mut dec: std.compress.xz.StreamDecoder, input: Vec<u8>, fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.compress.xz.Error } {
+    let out: Vec<u8> = Vec.new<u8>()
+    let total = 0u64
+    let chunk = 1024u64 * 1024u64
+    let pos = 0u64
+    while pos < input.len() {
+        let end = if pos + chunk < input.len() { pos + chunk } else { input.len() }
+        let piece: [u8] = input[pos..end]
+        let n = std.compress.xz.StreamDecoder.push(mut dec, piece, mut out)?
+        if out.len() > 0 {
+            let _ = std.sys.Fs.write_at(fd, total, out.view_of())?
+            total += out.len()
+            out = Vec.new<u8>()
+        }
+        let _ = n
+        pos = end
+    }
+    let _ = std.compress.xz.StreamDecoder.finish(mut dec, mut out)?
+    if out.len() > 0 {
+        let _ = std.sys.Fs.write_at(fd, total, out.view_of())?
+        total += out.len()
+    }
+    total
+}
+
+priv fn normalize_path(raw: str) -> str {
+    let p: str = raw.clone()
+    if p.len() >= 2u64 && p.byte(0u64) == 46u8 && p.byte(1u64) == 47u8 {
+        p = p[2u64..p.len()].clone()
+    }
+    while p.len() > 0u64 && p.byte(p.len() - 1u64) == 47u8 {
+        p = p[0u64..p.len() - 1u64].clone()
+    }
+    p.clone()
+}
+
+priv fn find_entry(tree: Tree, path: str) -> u64 {
+    tree.by_path.get(path) ?? std.u64.MAX
+}
+
+priv fn ensure_dir(mut tree: Tree, path: str, mode: u64, mtime: u64) -> u64 {
+    let found = find_entry(tree, path)
+    if found != std.u64.MAX { return found }
+    let idx = tree.entries.len()
+    tree.entries.push(Entry {
+        path: path.clone(), kind: 1u8, mode: mode, mtime: mtime,
+        size: 0u64, tar_at: 0u64, link: "",
+    })
+    tree.by_path.insert(path.clone(), idx)
+    idx
+}
+
+priv fn ensure_parents(mut tree: Tree, path: str, mtime: u64) {
+    let start = 0u64
+    while start < path.len() {
+        if path.byte(start) == 47u8 {
+            if start > 0u64 {
+                let parent: str = path[0u64..start].clone()
+                let _ = ensure_dir(mut tree, parent, 493u64, mtime)
+            }
+        }
+        start += 1u64
+    }
+}
+
+priv fn accept_entry(mut tree: Tree, header: std.compress.tar.Header) {
+    let path = normalize_path(header.path)
+    if path.len() == 0u64 {
+        // Root directory metadata.
+        tree.entries[0].mode = header.mode.to_u64()
+        tree.entries[0].mtime = header.mtime.to_u64()
+        return
+    }
+    ensure_parents(mut tree, path, header.mtime.to_u64())
+    let k: u8 = match header.kind {
+        .Directory => 1u8,
+        .Symlink => 2u8,
+        .Hardlink => 3u8,
+        .Regular | .CharDevice | .BlockDevice | .Fifo => 0u8,
+    }
+    let idx = tree.entries.len()
+    tree.entries.push(Entry {
+        path: path.clone(),
+        kind: k,
+        mode: header.mode.to_u64(),
+        mtime: header.mtime.to_u64(),
+        size: if k == 0u8 { header.size } else { 0u64 },
+        tar_at: 0u64,
+        link: header.link.clone(),
+    })
+    tree.by_path.insert(path.clone(), idx)
+    tree.last_index = idx
+}
+
+/// Drain one entry tree.buffer's worth of tar steps.
+priv fn drain_steps(mut tr: std.compress.tar.Reader, mut tree: Tree) -> bool fails { std.compress.tar.Error } {
+    let ended = false
+    loop {
+        let step = std.compress.tar.Reader.next(mut tr)?
+        match step {
+            .Entry { header } => { accept_entry(mut tree, header) }
+            .Data { at, len } => {
+                let path_idx = tree.last_index
+                if path_idx != std.u64.MAX {
+                    if tree.entries[path_idx].tar_at == 0u64 && tree.entries[path_idx].size > 0u64 {
+                        tree.entries[path_idx].tar_at = std.compress.tar.Reader.offset(tr) - len
+                    }
+                }
+                let _ = at
+            }
+            .EntryEnd => {}
+            .End => { ended = true; break }
+            .NeedMore => { break }
+        }
+    }
+    ended
+}
+
+priv fn scan_tar(tar_path: str, tar_len: u64) -> Tree needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.compress.tar.Error } {
+    let fd = std.sys.Fs.open(tar_path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let tr = std.compress.tar.Reader.with_options(std.compress.tar.Options.raw())
+    let tree: Tree = Tree {
+        entries: Vec.new<Entry>(), by_path: Map.new<str, u64>(), last_index: 0u64,
+    }
+    tree.entries.push(Entry {
+        path: "", kind: 1u8, mode: 493u64, mtime: 0u64, size: 0u64, tar_at: 0u64, link: "",
+    })
+    tree.by_path.insert("", 0u64)
+    let pos = 0u64
+    let chunk = 1024u64 * 1024u64
+    let ended = false
+    while pos < tar_len && !ended {
+        let end = if pos + chunk < tar_len { pos + chunk } else { tar_len }
+        let buf = std.sys.Fs.read_exact_at(fd, pos, end - pos)?
+        std.compress.tar.Reader.push(mut tr, buf.view_of())
+        pos = end
+        ended = drain_steps(mut tr, mut tree)?
+    }
+    std.compress.tar.Reader.finish(mut tr)
+    if !ended {
+        let _ = drain_steps(mut tr, mut tree)?
+    }
+    // Hardlinks share the target's data by turning into a regular file copy.
+    for i in 1..tree.entries.len() {
+        if tree.entries[i].kind == 3u8 {
+            let target = normalize_path(tree.entries[i].link)
+            let t = tree.by_path.get(target) ?? std.u64.MAX
+            if t != std.u64.MAX && t != i && tree.entries[t].kind == 0u8 {
+                tree.entries[i].kind = 0u8
+                tree.entries[i].size = tree.entries[t].size
+                tree.entries[i].tar_at = tree.entries[t].tar_at
+            } else {
+                tree.entries[i].kind = 0u8
+            }
+        }
+    }
+    tree
+}
+
+priv fn write_ext2(tree: Tree, tar_path: str, output_path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let n_entries = tree.entries.len()
+    let inodes = n_entries + 10u64
+    let inode_blocks = (inodes * INODE_SIZE + BLOCK_SIZE - 1u64) / BLOCK_SIZE
+    let inode_bitmap_blocks = (inodes + 8u64 * BLOCK_SIZE - 1u64) / (8u64 * BLOCK_SIZE)
+    // Upper bound on data blocks to size the block bitmap before block assignment.
+    let est_data_blocks = 0u64
+    for i in 0..n_entries {
+        let need: u64 = if tree.entries[i].kind == 2u8 && tree.entries[i].link.len() >= 60u64 { tree.entries[i].link.len() }
+                   else if tree.entries[i].kind == 0u8 { tree.entries[i].size } else { 0u64 }
+        let blocks = (need + BLOCK_SIZE - 1u64) / BLOCK_SIZE
+        est_data_blocks += blocks + 1u64
+        if blocks > 12u64 { est_data_blocks += 1u64 }
+        if blocks > 12u64 + 1024u64 { est_data_blocks += 1u64 + (blocks - 1036u64 + 1023u64) / 1024u64 }
+    }
+    let est_total = 4096u64 + inode_blocks + est_data_blocks
+    let block_bitmap_blocks = (est_total + 8u64 * BLOCK_SIZE - 1u64) / (8u64 * BLOCK_SIZE)
+    let first_inode_block = 2u64 + block_bitmap_blocks + inode_bitmap_blocks
+    let first_data_block = first_inode_block + inode_blocks
+
+    // Assign directory block regions.
+    let dir_capacity: Vec<u64> = Vec.filled<u64>(n_entries, 0u64)
+    for i in 1..n_entries {
+        let parent = parent_index(tree, tree.entries[i].path)
+        if parent != std.u64.MAX { dir_capacity[parent] += 16u64 + name_len(tree.entries[i].path) }
+    }
+    let dir_block_of: Vec<u64> = Vec.filled<u64>(n_entries, 0u64)
+    let dir_blocks_len: Vec<u64> = Vec.filled<u64>(n_entries, 0u64)
+    let next_block = first_data_block
+    for i in 0..n_entries {
+        if tree.entries[i].kind == 1u8 {
+            let need = dir_capacity[i] + 32u64 // . and ..
+            let blocks = (need + BLOCK_SIZE - 1u64) / BLOCK_SIZE
+            let nblocks = if blocks == 0u64 { 1u64 } else { blocks }
+            dir_block_of[i] = next_block
+            dir_blocks_len[i] = nblocks
+            next_block += nblocks
+        }
+    }
+
+    // Assign file/symlink data blocks.
+    let file_block_of: Vec<u64> = Vec.filled<u64>(n_entries, 0u64)
+    let file_blocks: Vec<u64> = Vec.filled<u64>(n_entries, 0u64)
+    for i in 0..n_entries {
+        let need: u64 = if tree.entries[i].kind == 2u8 && tree.entries[i].link.len() >= 60u64 { tree.entries[i].link.len() }
+                   else if tree.entries[i].kind == 0u8 { tree.entries[i].size } else { 0u64 }
+        if need > 0u64 {
+            let blocks = (need + BLOCK_SIZE - 1u64) / BLOCK_SIZE
+            file_block_of[i] = next_block
+            file_blocks[i] = blocks
+            next_block += blocks
+        }
+    }
+
+    // Assign indirect pointer blocks after data blocks.
+    let ind_block_of: Vec<u64> = Vec.filled<u64>(n_entries, 0u64)
+    let dind_block_of: Vec<u64> = Vec.filled<u64>(n_entries, 0u64)
+    let dind_data_of: Vec<u64> = Vec.filled<u64>(n_entries, 0u64)
+    let dind_blocks_len: Vec<u64> = Vec.filled<u64>(n_entries, 0u64)
+    for i in 0..n_entries {
+        let n = file_blocks[i]
+        if n > 12u64 {
+            ind_block_of[i] = next_block
+            next_block += 1u64
+        }
+        if n > 12u64 + 1024u64 {
+            let extra = n - 12u64 - 1024u64
+            let dind_data = (extra + 1023u64) / 1024u64
+            dind_block_of[i] = next_block
+            dind_data_of[i] = next_block + 1u64
+            dind_blocks_len[i] = dind_data
+            next_block += 1u64 + dind_data
+        }
+    }
+    let used_blocks = next_block
+    let total_blocks = used_blocks + 64u64
+
+    let out = std.sys.Fs.open(output_path, std.sys.OpenHow.ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move out)
+    std.sys.Fs.truncate(out, total_blocks * BLOCK_SIZE)?
+
+    // Block bitmap (block 2..) and inode bitmap.
+    let block_bitmap: Vec<u8> = Vec.filled<u8>(block_bitmap_blocks * BLOCK_SIZE, 0u8)
+    let bb: [u8] = block_bitmap.view_of_mut()
+    for b in 0..used_blocks {
+        bb[b / 8u64] = bb[b / 8u64] | (1u64 << (b % 8u64)).to_u8()
+    }
+    let inode_bitmap: Vec<u8> = Vec.filled<u8>(inode_bitmap_blocks * BLOCK_SIZE, 0u8)
+    let ibm: [u8] = inode_bitmap.view_of_mut()
+    for i in 0..n_entries {
+        let ino = i + 2u64
+        ibm[ino / 8u64] = ibm[ino / 8u64] | (1u64 << (ino % 8u64)).to_u8()
+    }
+    let _ = std.sys.Fs.write_at(out, 2u64 * BLOCK_SIZE, block_bitmap.view_of())?
+    let _ = std.sys.Fs.write_at(out, (2u64 + block_bitmap_blocks) * BLOCK_SIZE, inode_bitmap.view_of())?
+
+    // Superblock and group descriptor.
+    let sb = ext2.Superblock {
+        inodes_count: inodes,
+        blocks_count: total_blocks,
+        free_blocks_count: total_blocks - used_blocks,
+        free_inodes_count: inodes - n_entries,
+        first_data_block: 0u64,
+        log_block_size: 2u64,
+        block_size: BLOCK_SIZE,
+        blocks_per_group: total_blocks,
+        inodes_per_group: inodes,
+        inode_size: INODE_SIZE,
+        first_ino: 11u64,
+    }
+    let sb_raw: Vec<u8> = Vec.filled<u8>(1024u64, 0u8)
+    ext2.encode_superblock(mut sb_raw.view_of_mut(), sb)
+    let _ = std.sys.Fs.write_at(out, 1024u64, sb_raw.view_of())?
+    let gd: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+    ext2.write_u32_le(mut gd.view_of_mut(), ext2.GD_BLOCK_BITMAP, 2u64)
+    ext2.write_u32_le(mut gd.view_of_mut(), ext2.GD_INODE_BITMAP, 2u64 + block_bitmap_blocks)
+    ext2.write_u32_le(mut gd.view_of_mut(), ext2.GD_INODE_TABLE, first_inode_block)
+    ext2.write_u16_le(mut gd.view_of_mut(), ext2.GD_FREE_BLOCKS, total_blocks - used_blocks)
+    ext2.write_u16_le(mut gd.view_of_mut(), ext2.GD_FREE_INODES, inodes - n_entries)
+    ext2.write_u16_le(mut gd.view_of_mut(), ext2.GD_USED_DIRS, 1u64)
+    let _ = std.sys.Fs.write_at(out, BLOCK_SIZE, gd.view_of())?
+
+    let tar_fd = std.sys.Fs.open(tar_path, std.sys.OpenHow.ReadWrite)?
+    defer std.sys.Fs.close_quiet(move tar_fd)
+
+    let inode_table: Vec<u8> = Vec.new<u8>()
+    // Inode 1 is reserved; root is inode 2.
+    let reserved: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+    inode_table.push_bytes(reserved.view_of())
+
+    for i in 0..n_entries {
+        let e = tree.entries[i]
+        let ino = i + 2u64
+        let mode: u64 = if e.kind == 1u8 { ext2.INODE_S_IFDIR | (e.mode & 0o7777u64) }
+                         else if e.kind == 2u8 { ext2.INODE_S_IFLNK | (e.mode & 0o7777u64) }
+                         else { ext2.INODE_S_IFREG | (e.mode & 0o7777u64) }
+        let raw_inode: Vec<u8> = Vec.filled<u8>(128u64, 0u8)
+        let inode_mut: [u8] = raw_inode.view_of_mut()
+        let inode = ext2.Inode { ino, mode, size: e.size, links: 1u64, block: 0u64 }
+        ext2.encode_inode(mut inode_mut, inode)
+        ext2.write_u32_le(mut inode_mut, ext2.INODE_MTIME, e.mtime & 0xffffffffu64)
+        ext2.write_u32_le(mut inode_mut, ext2.INODE_CTIME, e.mtime & 0xffffffffu64)
+        ext2.write_u32_le(mut inode_mut, ext2.INODE_ATIME, e.mtime & 0xffffffffu64)
+        if e.kind == 1u8 {
+            let _sz = write_directory(out, tree, i, ino, dir_block_of[i], dir_blocks_len[i], mut inode_mut)?
+            ext2.write_u32_le(mut inode_mut, ext2.INODE_SIZE, dir_blocks_len[i] * BLOCK_SIZE)
+            ext2.write_u32_le(mut inode_mut, ext2.INODE_BLOCKS_512, dir_blocks_len[i] * 8u64)
+        } else if e.kind == 2u8 {
+            write_symlink(out, e.link, file_block_of[i], file_blocks[i], mut inode_mut, inode)?
+            ext2.write_u32_le(mut inode_mut, ext2.INODE_SIZE, e.link.len())
+        } else if e.kind == 0u8 && e.size > 0u64 {
+            write_file_blocks(out, tar_fd, e.tar_at, e.size, file_block_of[i], file_blocks[i], mut inode_mut, inode,
+                ind_block_of[i], dind_block_of[i], dind_data_of[i], dind_blocks_len[i])?
+            ext2.write_u32_le(mut inode_mut, ext2.INODE_BLOCKS_512, file_blocks[i] * 8u64)
+        }
+        inode_table.push_bytes(inode_mut)
+        let pad: Vec<u8> = Vec.filled<u8>(128u64, 0u8)
+        inode_table.push_bytes(pad.view_of())
+    }
+    // Write inode table.
+    let inode_bytes: [u8] = inode_table.view_of()
+    let ib = 0u64
+    while ib * BLOCK_SIZE < inode_bytes.len() {
+        let lo = ib * BLOCK_SIZE
+        let hi = if lo + BLOCK_SIZE < inode_bytes.len() { lo + BLOCK_SIZE } else { inode_bytes.len() }
+        let _ = std.sys.Fs.write_at(out, (first_inode_block + ib) * BLOCK_SIZE, inode_bytes[lo..hi])?
+        ib += 1u64
+    }
+    std.sys.Fs.sync(out, std.os.SyncMode.Stable)?
+}
+
+priv fn write_symlink(fd: std.os.Fd, target: str, first_block: u64, blocks: u64, mut inode_raw: [u8], inode: ext2.Inode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if target.len() < 60u64 {
+        for i in 0..target.len() { inode_raw[ext2.INODE_BLOCK + i] = target.byte(i) }
+        return
+    }
+    if blocks == 0u64 { return }
+    let buf: Vec<u8> = Vec.filled<u8>(blocks * BLOCK_SIZE, 0u8)
+    let bm: [u8] = buf.view_of_mut()
+    for i in 0..target.len() { bm[i] = target.byte(i) }
+    let _ = std.sys.Fs.write_at(fd, first_block * BLOCK_SIZE, buf.view_of())?
+    ext2.encode_inode_block(mut inode_raw, 0u64, first_block)
+}
+
+priv fn write_pointer_block(fd: std.os.Fd, block: u64, pointers: Vec<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf: Vec<u8> = Vec.filled<u8>(BLOCK_SIZE, 0u8)
+    let bm: [u8] = buf.view_of_mut()
+    for i in 0..pointers.len() {
+        if i < 1024u64 {
+            ext2.write_u32_le(mut bm, i * 4u64, pointers[i])
+        }
+    }
+    let _ = std.sys.Fs.write_at(fd, block * BLOCK_SIZE, buf.view_of())?
+}
+
+priv fn write_file_blocks(fd: std.os.Fd, tar_fd: std.os.Fd, tar_at: u64, size: u64,
+                           first_block: u64, blocks: u64, mut inode_raw: [u8], inode: ext2.Inode,
+                           ind_block: u64, dind_block: u64, dind_data: u64, dind_len: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Copy payload in large contiguous chunks; file blocks are contiguous on both sides.
+    let done = 0u64
+    let chunk = 1024u64 * 1024u64
+    while done < size {
+        let want = if done + chunk < size { chunk } else { size - done }
+        let data = std.sys.Fs.read_exact_at(tar_fd, tar_at + done, want)?
+        let _ = std.sys.Fs.write_at(fd, first_block * BLOCK_SIZE + done, data.view_of())?
+        done += want
+    }
+    // Direct pointers.
+    let dirs = if blocks < 12u64 { blocks } else { 12u64 }
+    for i in 0..dirs {
+        ext2.write_u32_le(mut inode_raw, ext2.INODE_BLOCK + i * 4u64, first_block + i)
+    }
+    // Single indirect pointer block.
+    if blocks > 12u64 {
+        let ptrs: Vec<u64> = Vec.new<u64>()
+        let count = if blocks - 12u64 < 1024u64 { blocks - 12u64 } else { 1024u64 }
+        for j in 0..count { ptrs.push(first_block + 12u64 + j) }
+        write_pointer_block(fd, ind_block, ptrs)?
+        ext2.write_u32_le(mut inode_raw, ext2.INODE_BLOCK + 12u64 * 4u64, ind_block)
+    }
+    // Double indirect.
+    if blocks > 12u64 + 1024u64 {
+        let dind_ptrs: Vec<u64> = Vec.new<u64>()
+        for j in 0..dind_len { dind_ptrs.push(dind_data + j) }
+        write_pointer_block(fd, dind_block, dind_ptrs)?
+        // Fill each leaf pointer block.
+        for j in 0..dind_len {
+            let leaf_ptrs: Vec<u64> = Vec.new<u64>()
+            let base_index = 12u64 + 1024u64 + j * 1024u64
+            let remain = if blocks > base_index { blocks - base_index } else { 0u64 }
+            let count = if remain < 1024u64 { remain } else { 1024u64 }
+            for k in 0..count { leaf_ptrs.push(first_block + base_index + k) }
+            write_pointer_block(fd, dind_data + j, leaf_ptrs)?
+        }
+        ext2.write_u32_le(mut inode_raw, ext2.INODE_BLOCK + 13u64 * 4u64, dind_block)
+    }
+    let _ = inode
+}
+
+priv fn name_len(path: str) -> u64 {
+    match std.bytes.rfind_byte(path, 47u8) {
+        .Some(v) => path.len() - v - 1u64,
+        .None => path.len(),
+    }
+}
+
+priv fn parent_path(path: str) -> str {
+    match std.bytes.rfind_byte(path, 47u8) {
+        .Some(v) => path[0u64..v].clone(),
+        .None => "",
+    }
+}
+
+priv fn parent_index(tree: Tree, path: str) -> u64 {
+    let parent = parent_path(path)
+    tree.by_path.get(parent) ?? std.u64.MAX
+}
+
+priv fn name_of(path: str) -> str {
+    match std.bytes.rfind_byte(path, 47u8) {
+        .Some(v) => path[v + 1u64..path.len()].clone(),
+        .None => path.clone(),
+    }
+}
+
+/// Build the directory blocks for entry `idx`, write them, set the inode's direct block pointers,
+/// and return the directory size in bytes.
+priv fn write_directory(fd: std.os.Fd, tree: Tree, idx: u64, ino: u64, first_block: u64, blocks: u64, mut inode_raw: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_ino = if idx == 0u64 { 2u64 } else {
+        let pi = parent_index(tree, tree.entries[idx].path)
+        if pi == std.u64.MAX { 2u64 } else { pi + 2u64 }
+    }
+    // Collect (ino, name, type) records.
+    let rec_ino: Vec<u64> = Vec.new<u64>()
+    let rec_type: Vec<u64> = Vec.new<u64>()
+    let rec_name: Vec<str> = Vec.new<str>()
+    rec_ino.push(ino); rec_type.push(ext2.EXT2_FT_DIR); rec_name.push(".")
+    rec_ino.push(parent_ino); rec_type.push(ext2.EXT2_FT_DIR); rec_name.push("..")
+    for i in 1..tree.entries.len() {
+        if parent_index(tree, tree.entries[i].path) == idx {
+            rec_ino.push(i + 2u64)
+            let ft: u64 = if tree.entries[i].kind == 1u8 { ext2.EXT2_FT_DIR }
+                           else if tree.entries[i].kind == 2u8 { ext2.EXT2_FT_SYMLINK }
+                           else { ext2.EXT2_FT_REG_FILE }
+            rec_type.push(ft)
+            rec_name.push(name_of(tree.entries[i].path))
+        }
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(blocks * BLOCK_SIZE, 0u8)
+    let bm: [u8] = buf.view_of_mut()
+    let b = 0u64
+    let pos_in_block = 0u64
+    for r in 0..rec_ino.len() {
+        let need = ((8u64 + rec_name[r].len() + 3u64) / 4u64) * 4u64
+        // Need the final record in a block to absorb the rest of the block, so require at least
+        // `need` bytes plus (if more records follow) a 12-byte minimum for the next record.
+        let min_next = if r + 1u64 < rec_ino.len() { 12u64 } else { 0u64 }
+        if pos_in_block + need + min_next > BLOCK_SIZE && pos_in_block > 0u64 {
+            // Pad the previous record to the end of this block.
+            pad_last_record(mut bm, b * BLOCK_SIZE, pos_in_block)
+            b += 1u64
+            pos_in_block = 0u64
+        }
+        let at = b * BLOCK_SIZE + pos_in_block
+        let next_need = if r + 1u64 < rec_ino.len() {
+            ((8u64 + rec_name[r + 1u64].len() + 3u64) / 4u64) * 4u64
+        } else { 0u64 }
+        let rec_len = if r + 1u64 == rec_ino.len() || pos_in_block + need + next_need > BLOCK_SIZE {
+            BLOCK_SIZE - pos_in_block
+        } else { need }
+        ext2.encode_dir_entry(mut bm, at, rec_ino[r], rec_len, rec_type[r], rec_name[r])
+        pos_in_block += rec_len
+        if pos_in_block >= BLOCK_SIZE { b += 1u64; pos_in_block = 0u64 }
+    }
+    if pos_in_block > 0u64 {
+        pad_last_record(mut bm, b * BLOCK_SIZE, pos_in_block)
+    }
+    let _ = std.sys.Fs.write_at(fd, first_block * BLOCK_SIZE, buf.view_of())?
+    let dirs = if blocks < 12u64 { blocks } else { 12u64 }
+    for j in 0..dirs {
+        ext2.write_u32_le(mut inode_raw, ext2.INODE_BLOCK + j * 4u64, first_block + j)
+    }
+    blocks * BLOCK_SIZE
+}
+
+priv fn pad_last_record(mut buf: [u8], block_start: u64, used: u64) {
+    // Find the last record start in this block and extend it to the block end.
+    let scan = block_start
+    let last = block_start
+    while scan < block_start + used {
+        let rl = ext2.dir_record_len(buf, scan)
+        last = scan
+        if rl == 0u64 { break }
+        scan += rl
+    }
+    ext2.write_u16_le(mut buf, last + ext2.DIR_REC_LEN, block_start + BLOCK_SIZE - last)
+}

@@ -1,0 +1,228 @@
+namespace kernel;
+
+/// Filesystem layer over virtio-blk. The on-disk ext2 format lives once in `pkg/ext2`, shared
+/// with the host image builder; this module provides the block device and path resolution and
+/// exposes a small VFS-shaped API (`vfs_*`) that syscalls use instead of talking to ext2 directly.
+pub const EXT2_BLOCK_SIZE: u64 = 4096
+pub const EXT2_PTRS_PER_BLOCK: u64 = 1024
+
+/// Kernel state block layout used by the filesystem layer.
+pub const STATE_SB: u64 = 64
+pub const STATE_CACHE_BLOCK: u64 = 128
+pub const STATE_CACHE_DATA: u64 = 136
+pub const STATE_SUPER_VALID: u64 = 140
+pub const STATE_SCRATCH: u64 = 256
+pub const SCRATCH_BYTES: u64 = 4096
+pub const STATE_PATH_BUF: u64 = 4352
+pub const PATH_BUF_BYTES: u64 = 1024
+
+/// ext2 constants not yet pulled from the shared package.
+pub const INODE_UID: u64 = 2
+pub const INODE_GID: u64 = 24
+
+pub fn rootfs_state() -> u64 needs { Io } { Io.state() }
+
+pub fn rootfs_valid() -> bool needs { Io, Mem } {
+    Mem.read64(Io.state() + STATE_SUPER_VALID) != 0u64
+}
+
+pub fn rootfs_inodes_per_group() -> u64 needs { Io, Mem } {
+    Mem.read64(Io.state() + STATE_SB + 16u64)
+}
+
+pub fn rootfs_inode_size() -> u64 needs { Io, Mem } {
+    Mem.read64(Io.state() + STATE_SB + 24u64)
+}
+
+pub fn rootfs_blocks_count() -> u64 needs { Io, Mem } {
+    Mem.read64(Io.state() + STATE_SB + 32u64)
+}
+
+pub fn rootfs_blocks_per_group() -> u64 needs { Io, Mem } {
+    Mem.read64(Io.state() + STATE_SB + 40u64)
+}
+
+pub fn rootfs_first_data_block() -> u64 needs { Io, Mem } {
+    Mem.read64(Io.state() + STATE_SB + 48u64)
+}
+
+pub fn rootfs_inodes_count() -> u64 needs { Io, Mem } {
+    Mem.read64(Io.state() + STATE_SB)
+}
+
+/// Read one 4 KiB filesystem block from the virtio block device into `dst`.
+pub fn rootfs_io_block(block: u64, dst: u64) -> bool needs { Io, Mem } {
+    if virtio_read_sectors(block * 8u64, 8u64) != 4096u64 {
+        return false
+    }
+    Mem.copy(dst, virtio_data_addr() + 16u64, 4096u64)
+    true
+}
+
+/// Mount the ext2 filesystem from the virtio block device, decoding the superblock with the
+/// shared `ext2` package.
+pub fn rootfs_mount() -> bool needs { Io, Mem } {
+    let dst = Io.state() + STATE_SCRATCH
+    if !rootfs_io_block(0u64, dst) { return false }
+    let magic = Mem.read16(dst + 1024u64 + ext2.SB_MAGIC)
+    if magic != ext2.EXT2_MAGIC { return false }
+    Mem.write64(Io.state() + STATE_SB, Mem.read32(dst + 1024u64 + ext2.SB_INODES_COUNT))
+    Mem.write64(Io.state() + STATE_SB + 8u64, 4096u64)
+    Mem.write64(Io.state() + STATE_SB + 16u64, Mem.read32(dst + 1024u64 + ext2.SB_INODES_PER_GROUP))
+    Mem.write64(Io.state() + STATE_SB + 24u64, Mem.read16(dst + 1024u64 + ext2.SB_INODE_SIZE))
+    Mem.write64(Io.state() + STATE_SB + 32u64, Mem.read32(dst + 1024u64 + ext2.SB_BLOCKS_COUNT))
+    Mem.write64(Io.state() + STATE_SB + 40u64, Mem.read32(dst + 1024u64 + ext2.SB_BLOCKS_PER_GROUP))
+    Mem.write64(Io.state() + STATE_SB + 48u64, Mem.read32(dst + 1024u64 + ext2.SB_FIRST_DATA_BLOCK))
+    Mem.write64(Io.state() + STATE_CACHE_BLOCK, 0u64)
+    Mem.write64(Io.state() + STATE_CACHE_BLOCK + 8u64, 0u64)
+    Mem.write64(Io.state() + STATE_SUPER_VALID, 1u64)
+    true
+}
+
+/// Byte offset of inode `ino`'s record in the image. Inode table starts at team block in the
+/// first group descriptor (offset 4096 + 8 for 4 KiB blocks).
+pub fn rootfs_inode_offset(ino: u64) -> u64 needs { Io, Mem } {
+    if ino == 0u64 { return 0u64 }
+    let gd = Io.state() + STATE_SCRATCH
+    if !rootfs_io_block(1u64, gd) { return 0u64 }
+    let inode_table_block = Mem.read32(gd + ext2.GD_INODE_TABLE)
+    let inode_size = rootfs_inode_size()
+    inode_table_block * 4096u64 + (ino - 1u64) * inode_size
+}
+
+/// Read and decode inode `ino`. Returns the inode or a zero inode on failure.
+pub fn rootfs_inode(ino: u64) -> ext2.Inode needs { Io, Mem } {
+    let off = rootfs_inode_offset(ino)
+    if off == 0u64 { return ext2.Inode { ino: 0u64, mode: 0u64, size: 0u64, links: 0u64, block: 0u64 } }
+    let block_no = off / 4096u64
+    let within = off % 4096u64
+    let dst = Io.state() + STATE_SCRATCH
+    if !rootfs_io_block(block_no, dst) {
+        return ext2.Inode { ino: 0u64, mode: 0u64, size: 0u64, links: 0u64, block: 0u64 }
+    }
+    let raw_addr = dst + within
+    let mode = Mem.read16(raw_addr + ext2.INODE_MODE)
+    let size = Mem.read32(raw_addr + ext2.INODE_SIZE)
+    let links = Mem.read16(raw_addr + ext2.INODE_LINKS)
+    ext2.Inode { ino, mode, size, links, block: raw_addr, blocks_512: Mem.read32(raw_addr + ext2.INODE_BLOCKS_512) }
+}
+
+/// Block pointer at `index` for inode `ino`, walking single and double indirect blocks.
+pub fn rootfs_inode_block(ino: u64, index: u64) -> u64 needs { Io, Mem } {
+    if index < ext2.EXT2_IND_BLOCK {
+        return rootfs_inode_block_direct(ino, index)
+    }
+    if index < ext2.EXT2_IND_BLOCK + EXT2_PTRS_PER_BLOCK {
+        let ind = rootfs_inode_block_direct(ino, ext2.EXT2_IND_BLOCK)
+        if ind == 0u64 { return 0u64 }
+        let dst = Io.state() + STATE_SCRATCH
+        if !rootfs_io_block(ind, dst) { return 0u64 }
+        return Mem.read32(dst + (index - ext2.EXT2_IND_BLOCK) * 4u64)
+    }
+    if index < ext2.EXT2_IND_BLOCK + EXT2_PTRS_PER_BLOCK + EXT2_PTRS_PER_BLOCK * EXT2_PTRS_PER_BLOCK {
+        let dind = rootfs_inode_block_direct(ino, ext2.EXT2_DIND_BLOCK)
+        if dind == 0u64 { return 0u64 }
+        let rel = index - ext2.EXT2_IND_BLOCK - EXT2_PTRS_PER_BLOCK
+        let first = rel / EXT2_PTRS_PER_BLOCK
+        let second = rel % EXT2_PTRS_PER_BLOCK
+        let dst = Io.state() + STATE_SCRATCH
+        if !rootfs_io_block(dind, dst) { return 0u64 }
+        let leaf = Mem.read32(dst + first * 4u64)
+        if leaf == 0u64 { return 0u64 }
+        if !rootfs_io_block(leaf, dst) { return 0u64 }
+        return Mem.read32(dst + second * 4u64)
+    }
+    0u64
+}
+
+pub fn rootfs_inode_block_direct(ino: u64, index: u64) -> u64 needs { Io, Mem } {
+    let inode = rootfs_inode(ino)
+    if inode.ino == 0u64 || index >= 15u64 { return 0u64 }
+    Mem.read32(inode.block + ext2.INODE_BLOCK + index * 4u64)
+}
+
+/// Look up `name` in directory `dir_ino`, searching its blocks with the shared directory entry
+/// decoder. Returns the child inode number or zero.
+pub fn rootfs_lookup(dir_ino: u64, name: [u8]) -> u64 needs { Hal, Io, Mem } {
+    if name.len() > PATH_BUF_BYTES { return 0u64 }
+    let name_buf = Io.state() + STATE_PATH_BUF
+    for i in 0..name.len() {
+        Mem.write8(name_buf + i, name[i].to_u64())
+    }
+    rootfs_lookup_raw(dir_ino, name_buf, name.len())
+}
+
+/// Raw-memory directory lookup used by the VFS path walker. The name is copied to the kernel
+/// state path buffer before any inode or directory block is read, so the caller's buffer may
+/// safely alias the ext2 scratch area.
+pub fn rootfs_lookup_raw(dir_ino: u64, name_addr: u64, name_len: u64) -> u64 needs { Io, Mem } {
+    if name_len == 0u64 || name_len > PATH_BUF_BYTES { return 0u64 }
+    let name_buf = Io.state() + STATE_PATH_BUF
+    for i in 0..name_len {
+        Mem.write8(name_buf + i, Mem.read8(name_addr + i))
+    }
+    let dir = rootfs_inode(dir_ino)
+    if dir.ino == 0u64 || !ext2.is_directory_mode(dir.mode) { return 0u64 }
+    let blocks = (dir.size + 4095u64) / 4096u64
+    let dst = Io.state() + STATE_SCRATCH
+    for b in 0..blocks {
+        let block = rootfs_inode_block(dir_ino, b)
+        if block == 0u64 { continue }
+        if !rootfs_io_block(block, dst) { return 0u64 }
+        let at = 0u64
+        while at + ext2.DIR_NAME <= 4096u64 {
+            let rec_len = Mem.read16(dst + at + ext2.DIR_REC_LEN)
+            if rec_len < ext2.DIR_NAME || at + rec_len > 4096u64 { break }
+            let entry_name_len = Mem.read8(dst + at + ext2.DIR_NAME_LEN)
+            if entry_name_len == name_len && entry_name_len > 0u64 &&
+                    entry_name_len <= rec_len - ext2.DIR_NAME {
+                let matched = true
+                for i in 0..name_len {
+                    if Mem.read8(dst + at + ext2.DIR_NAME + i) != Mem.read8(name_buf + i) {
+                        matched = false
+                        break
+                    }
+                }
+                if matched {
+                    let child = Mem.read32(dst + at + ext2.DIR_INODE)
+                    if child != 0u64 { return child }
+                }
+            }
+            at += rec_len
+        }
+    }
+    0u64
+}
+
+/// Compatibility for the original bring-up caller; the VFS owns path and symlink resolution.
+pub fn vfs_lookup_path(path: [u8]) -> u64 needs { Hal, Io, Mem } {
+    vfs_lookup_slice(path)
+}
+
+/// Read up to `len` bytes of inode `ino` starting at byte offset `offset` into `dst`.
+/// Returns the number of bytes copied.
+pub fn rootfs_read_inode(ino: u64, offset: u64, dst: u64, len: u64) -> u64 needs { Io, Mem } {
+    let inode = rootfs_inode(ino)
+    if inode.ino == 0u64 || inode.size == 0u64 || offset >= inode.size { return 0u64 }
+    let available = inode.size - offset
+    let want = if len < available { len } else { available }
+    let done = 0u64
+    let scratch = Io.state() + STATE_SCRATCH
+    while done < want {
+        let pos = offset + done
+        let block_index = pos / 4096u64
+        let within = pos % 4096u64
+        let block = rootfs_inode_block(ino, block_index)
+        if block == 0u64 { return done }
+        if !rootfs_io_block(block, scratch) { return done }
+        let chunk = if 4096u64 - within < want - done { 4096u64 - within } else { want - done }
+        Mem.copy(dst + done, scratch + within, chunk)
+        done += chunk
+    }
+    done
+}
+
+/// Compatibility for the original kernel bring-up caller. New code uses the VFS fd API.
+pub fn vfs_read(ino: u64, offset: u64, dst: u64, len: u64) -> u64 needs { Io, Mem } {
+    rootfs_read_inode(ino, offset, dst, len)
+}

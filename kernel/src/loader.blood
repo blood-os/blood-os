@@ -1,21 +1,387 @@
 namespace kernel;
 
-priv fn elf64_u64(image: u64, offset: u64) -> u64 needs { Mem } { Mem.read64(image + offset) }
+/// Kernel buffers and per-task memory state live in the fixed kernel state block. No heap or
+/// pointer casts are needed: all userspace addresses are translated through the current CR3.
+priv const LOAD_HEADER: u64 = 49152
+priv const LOAD_HEADER_BYTES: u64 = 4096
+priv const INTERP_PATH: u64 = 53248
+priv const INTERP_PATH_BYTES: u64 = 256
+pub const MM_STATE_OFFSET: u64 = 40960
+pub const MM_STATE_STRIDE: u64 = 64
+pub const MM_SLOTS: u64 = 2
+pub const BASH_BASE: u64 = 0x10000000
+pub const INTERP_BASE: u64 = 0x20000000
+pub const BASH_STACK_BASE: u64 = 0x08000000
+pub const MMAP_BASE: u64 = 0x30000000
+pub const PAGE_MASK: u64 = 0xfffffffffffff000
+pub const PAGE_USER_RW: u64 = 7
+pub const MM_ERR_INVAL: u64 = 0xffffffffffffffea
+pub const MM_ERR_NOMEM: u64 = 0xfffffffffffffff4
+pub const MM_ERR_BADF: u64 = 0xfffffffffffffff7
 
 @derive(Copy)
-priv struct ImageInfo {
-    entry: u64
-    phdr: u64
-    phnum: u64
-    phentsize: u64
+pub struct ElfInfo {
+    pub entry: u64
+    pub phdr: u64
+    pub phnum: u64
+    pub phentsize: u64
+    pub base: u64
+    pub end: u64
+    pub interp_offset: u64
+    pub interp_size: u64
 }
 
-priv fn no_image() -> ImageInfo {
-    ImageInfo { entry: 0u64, phdr: 0u64, phnum: 0u64, phentsize: 0u64 }
+priv fn no_elf() -> ElfInfo {
+    ElfInfo { entry: 0u64, phdr: 0u64, phnum: 0u64, phentsize: 0u64,
+        base: 0u64, end: 0u64, interp_offset: 0u64, interp_size: 0u64 }
 }
 
-/// Construct the Linux x86-64 initial stack expected by musl's _start and __libc_start_main.
-/// The auxv IDs match so musl does not enter its secure-execution poll/open fallback.
+priv fn elf64_u64(image: u64, offset: u64) -> u64 needs { Mem } { Mem.read64(image + offset) }
+
+priv fn loader_stage(label: [u8], value: u64) needs { Hal } {
+    Hal.serial_write(2u64, label, label.len)
+    let _ = write_decimal(value)
+    let newline = b"\n"
+    let _ = Hal.serial_write(2u64, newline, newline.len)
+}
+
+/// Map an already aligned virtual range with zero-filled supervisor-backed physical pages.
+priv fn map_anonymous(mut pmm: Pmm, mut vmm: Vmm, start: u64, len: u64) -> bool needs { Mem } {
+    if len == 0u64 { return true }
+    let end = (start + len + 4095u64) & PAGE_MASK
+    let page = start & PAGE_MASK
+    while page < end {
+        let physical = pmm.alloc_page()
+        if physical == 0u64 { return false }
+        Mem.zero(physical, 4096u64)
+        if !Vmm.map_4k(mut vmm, mut pmm, page, physical, PAGE_USER_RW) { return false }
+        page += 4096u64
+    }
+    true
+}
+
+/// Load one ELF file at `requested_base`. For ET_DYN, requested_base is the mapping start and
+/// the load bias is requested_base - minimum PT_LOAD vaddr. File data is copied through physical
+/// pages, so loading does not depend on the task's current CR3.
+pub fn load_elf(ino: u64, requested_base: u64, mut pmm: Pmm, mut vmm: Vmm) -> ElfInfo needs { Hal, Io, Mem } {
+    let header = Io.state() + LOAD_HEADER
+    let got = rootfs_read_inode(ino, 0u64, header, LOAD_HEADER_BYTES)
+    loader_stage(b"elf got=", got)
+    if got < 64u64 { return no_elf() }
+    if Mem.read32(header) & 0xffffffffu64 != 0x464c457fu64 { return no_elf() }
+    if Mem.read8(header + 4u64) != 2u64 { return no_elf() }
+    if Mem.read16(header + 18u64) != 62u64 { return no_elf() }
+    let kind = Mem.read16(header + 16u64)
+    let entry_offset = Mem.read64(header + 24u64)
+    let phoff = Mem.read64(header + 32u64)
+    let phentsize = Mem.read16(header + 54u64)
+    let phnum = Mem.read16(header + 56u64)
+    loader_stage(b"elf phnum=", phnum)
+    if phentsize < 56u64 || phoff + phnum * phentsize > got { return no_elf() }
+
+    let addr_min = 0xffffffffffffffffu64
+    let addr_max = 0u64
+    let phdr_vaddr = 0u64
+    let interp_offset = 0u64
+    let interp_size = 0u64
+    for i in 0..phnum {
+        let ph = header + phoff + i * phentsize
+        let ph_kind = Mem.read32(ph)
+        if ph_kind == 6u64 { phdr_vaddr = Mem.read64(ph + 16u64) }
+        if ph_kind == 3u64 {
+            interp_offset = Mem.read64(ph + 8u64)
+            interp_size = Mem.read64(ph + 32u64)
+        }
+        if ph_kind == 1u64 {
+            let vaddr = Mem.read64(ph + 16u64)
+            let memsz = Mem.read64(ph + 40u64)
+            if memsz > 0u64 {
+                let start = vaddr & PAGE_MASK
+                let end = (vaddr + memsz + 4095u64) & PAGE_MASK
+                if start < addr_min { addr_min = start }
+                if end > addr_max { addr_max = end }
+            }
+        }
+    }
+    loader_stage(b"elf min=", addr_min)
+    loader_stage(b"elf max=", addr_max)
+    if addr_max <= addr_min || addr_min == 0xffffffffffffffffu64 { return no_elf() }
+    let load_bias = if kind == 2u64 { 0u64 } else { requested_base - addr_min }
+    let map_len = addr_max - addr_min
+    let mapped = map_anonymous(mut pmm, mut vmm, requested_base, map_len)
+    loader_stage(b"elf mapped=", if mapped { 1u64 } else { 0u64 })
+    if !mapped { return no_elf() }
+
+    // Copy each PT_LOAD's file bytes into the already zero-filled destination pages.
+    for i in 0..phnum {
+        let ph = header + phoff + i * phentsize
+        if Mem.read32(ph) != 1u64 { continue }
+        let offset = Mem.read64(ph + 8u64)
+        let vaddr = Mem.read64(ph + 16u64)
+        let filesz = Mem.read64(ph + 32u64)
+        let memsz = Mem.read64(ph + 40u64)
+        if filesz > memsz {
+            loader_stage(b"bad segment sizes=", filesz)
+            return no_elf()
+        }
+        let segment = load_bias + vaddr
+        let done = 0u64
+        while done < filesz {
+            let virtual = segment + done
+            let within = virtual & 0xfffu64
+            let chunk = if 4096u64 - within < filesz - done { 4096u64 - within } else { filesz - done }
+            let physical = Vmm.translate(vmm, virtual)
+            if physical == 0u64 {
+                loader_stage(b"translate virtual=", virtual)
+                return no_elf()
+            }
+            let read_got = rootfs_read_inode(ino, offset + done, physical, chunk)
+            if read_got != chunk {
+                loader_stage(b"copy virtual=", virtual)
+                loader_stage(b"copy expected=", chunk)
+                loader_stage(b"copy got=", read_got)
+                return no_elf()
+            }
+            done += chunk
+        }
+    }
+    loader_stage(b"segments copied", 1u64)
+    let phdr = if phdr_vaddr != 0u64 { load_bias + phdr_vaddr } else { load_bias + phoff }
+    ElfInfo {
+        entry: load_bias + entry_offset,
+        phdr,
+        phnum,
+        phentsize,
+        base: load_bias,
+        end: load_bias + addr_max,
+        interp_offset,
+        interp_size,
+    }
+}
+
+/// Write a NUL-terminated string into the current task's initial stack, returning its address.
+priv fn put_user_string(top: u64, bytes: [u8]) -> u64 needs { Mem } {
+    let len = bytes.len()
+    let addr = top - len - 1u64
+    for i in 0..len { Mem.write8(addr + i, bytes[i].to_u64()) }
+    Mem.write8(addr + len, 0u64)
+    addr
+}
+
+/// Build the Linux initial stack for bash and its musl interpreter. The caller has switched to
+/// the bash CR3, so these are ordinary user virtual writes.
+priv fn init_bash_stack(main: ElfInfo, interpreter_base: u64) -> u64 needs { Mem } {
+    let top0 = BASH_STACK_BASE + 4u64 * 4096u64
+    let arg0 = put_user_string(top0, b"bash")
+    let top1 = arg0
+    let arg1 = put_user_string(top1, b"-c")
+    let top2 = arg1
+    let arg2 = put_user_string(top2, b"echo bash-ok")
+    let top3 = arg2
+    let env0 = put_user_string(top3, b"PATH=/usr/bin:/bin")
+    let top4 = env0
+    let env1 = put_user_string(top4, b"HOME=/root")
+    let top5 = env1
+    let env2 = put_user_string(top5, b"TERM=dumb")
+    let top6 = env2
+    let random = top6 - 16u64
+    for i in 0..16u64 { Mem.write8(random + i, (i * 17u64 + 3u64) & 0xffu64) }
+    let rsp = (top6 - 16u64 - 0x800u64) & 0xfffffffffffffff0u64
+
+    Mem.write64(rsp, 3u64) // argc
+    Mem.write64(rsp + 8u64, arg0)
+    Mem.write64(rsp + 16u64, arg1)
+    Mem.write64(rsp + 24u64, arg2)
+    Mem.write64(rsp + 32u64, 0u64)
+    Mem.write64(rsp + 40u64, env0)
+    Mem.write64(rsp + 48u64, env1)
+    Mem.write64(rsp + 56u64, env2)
+    Mem.write64(rsp + 64u64, 0u64)
+
+    let kinds: [u64; 15] = [3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 11u64, 12u64,
+        13u64, 14u64, 23u64, 25u64, 31u64, 0u64]
+    let values: [u64; 15] = [main.phdr, 56u64, main.phnum, 4096u64, interpreter_base, 0u64,
+        main.entry, 0u64, 0u64, 0u64, 0u64, 0u64, random, arg0, 0u64]
+    for i in 0..15u64 {
+        Mem.write64(rsp + 72u64 + i * 16u64, kinds[i])
+        Mem.write64(rsp + 80u64 + i * 16u64, values[i])
+    }
+    rsp
+}
+
+/// Per-task mm state is indexed by CR3 rather than a scheduler-global pointer. This keeps the
+/// assembly scheduler unchanged and lets syscalls find the active address space from CR3.
+priv fn mm_state_base(slot: u64) -> u64 needs { Io } { Io.state() + MM_STATE_OFFSET + slot * MM_STATE_STRIDE }
+
+pub fn mm_init(cr3: u64, brk_start: u64, mmap_next: u64) needs { Io, Mem } {
+    let slot = 0u64
+    while slot < MM_SLOTS {
+        let base = mm_state_base(slot)
+        let old = Mem.read64(base)
+        if old == cr3 || old == 0u64 {
+            Mem.write64(base, cr3)
+            Mem.write64(base + 8u64, brk_start)
+            Mem.write64(base + 16u64, brk_start)
+            Mem.write64(base + 24u64, mmap_next)
+            return
+        }
+        slot += 1u64
+    }
+}
+
+priv fn mm_current_state() -> u64 needs { Io, Mem } {
+    let cr3 = Mem.cr3_read()
+    let slot = 0u64
+    while slot < MM_SLOTS {
+        let base = mm_state_base(slot)
+        if Mem.read64(base) == cr3 { return base }
+        slot += 1u64
+    }
+    0u64
+}
+
+/// Linux mmap: anonymous and file-backed private mappings, including MAP_FIXED replacement.
+pub fn mm_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, offset: u64) -> u64 needs { Io, Mem } {
+    if len == 0u64 || offset & 0xfffu64 != 0u64 { return MM_ERR_INVAL }
+    let state = mm_current_state()
+    if state == 0u64 { return MM_ERR_INVAL }
+    let fixed = flags & 0x10u64 != 0u64
+    let start = if fixed { addr & PAGE_MASK } else { Mem.read64(state + 24u64) & PAGE_MASK }
+    let pages = (len + 4095u64) / 4096u64
+    if pages == 0u64 || start + pages * 4096u64 < start { return MM_ERR_INVAL }
+    let pmm = Pmm.load(Io.state() + PMM_STATE_OFFSET)
+    let vmm = Vmm.current()
+    let i = 0u64
+    while i < pages {
+        let virtual = start + i * 4096u64
+        if fixed {
+            let old = Vmm.unmap_4k(mut vmm, virtual)
+            if old != 0u64 { let _ = pmm.free_page(old) }
+        }
+        let physical = pmm.alloc_page()
+        if physical == 0u64 {
+            pmm.save(Io.state() + PMM_STATE_OFFSET)
+            return MM_ERR_NOMEM
+        }
+        Mem.zero(physical, 4096u64)
+        if flags & 0x20u64 == 0u64 && fd >= 3u64 {
+            let _ = vfs_fd_pread(fd, offset + i * 4096u64, physical, 4096u64)
+        }
+        let leaf_flags = if prot & 2u64 != 0u64 { 7u64 } else { 5u64 }
+        if !Vmm.map_4k(mut vmm, mut pmm, virtual, physical, leaf_flags) {
+            let _ = pmm.free_page(physical)
+            pmm.save(Io.state() + PMM_STATE_OFFSET)
+            return MM_ERR_NOMEM
+        }
+        i += 1u64
+    }
+    if !fixed { Mem.write64(state + 24u64, start + pages * 4096u64) }
+    pmm.save(Io.state() + PMM_STATE_OFFSET)
+    start
+}
+
+pub fn mm_mprotect(addr: u64, len: u64, prot: u64) -> u64 needs { Mem } {
+    if len == 0u64 { return 0u64 }
+    let vmm = Vmm.current()
+    let end = (addr + len + 4095u64) & PAGE_MASK
+    let page = addr & PAGE_MASK
+    while page < end {
+        let flags = if prot & 2u64 != 0u64 { 7u64 } else { 5u64 }
+        if !Vmm.protect_4k(mut vmm, page, flags) { return MM_ERR_INVAL }
+        page += 4096u64
+    }
+    0u64
+}
+
+pub fn mm_munmap(addr: u64, len: u64) -> u64 needs { Io, Mem } {
+    if len == 0u64 { return 0u64 }
+    let pmm = Pmm.load(Io.state() + PMM_STATE_OFFSET)
+    let vmm = Vmm.current()
+    let end = (addr + len + 4095u64) & PAGE_MASK
+    let page = addr & PAGE_MASK
+    while page < end {
+        let old = Vmm.unmap_4k(mut vmm, page)
+        if old != 0u64 { let _ = pmm.free_page(old) }
+        page += 4096u64
+    }
+    pmm.save(Io.state() + PMM_STATE_OFFSET)
+    0u64
+}
+
+/// Linux brk: grow or shrink the current task's heap with anonymous PMM-backed pages.
+pub fn mm_brk(addr: u64) -> u64 needs { Io, Mem } {
+    let state = mm_current_state()
+    if state == 0u64 { return MM_ERR_INVAL }
+    let start = Mem.read64(state + 8u64)
+    let current = Mem.read64(state + 16u64)
+    if addr == 0u64 || addr < start { return current }
+    let pmm = Pmm.load(Io.state() + PMM_STATE_OFFSET)
+    let vmm = Vmm.current()
+    if addr > current {
+        let page = (current + 4095u64) & PAGE_MASK
+        let end = (addr + 4095u64) & PAGE_MASK
+        while page < end {
+            if !map_anonymous(mut pmm, mut vmm, page, 4096u64) {
+                pmm.save(Io.state() + PMM_STATE_OFFSET)
+                return current
+            }
+            page += 4096u64
+        }
+    } else if addr < current {
+        let page = (addr + 4095u64) & PAGE_MASK
+        let end = (current + 4095u64) & PAGE_MASK
+        while page < end {
+            let old = Vmm.unmap_4k(mut vmm, page)
+            if old != 0u64 { let _ = pmm.free_page(old) }
+            page += 4096u64
+        }
+    }
+    Mem.write64(state + 16u64, addr)
+    pmm.save(Io.state() + PMM_STATE_OFFSET)
+    addr
+}
+
+priv fn load_image(mut pmm: Pmm, mut vmm: Vmm, image: u64, image_end: u64) -> ElfInfo needs { Mem } {
+    // Kept for the second, static scheduler witness task.
+    if image_end <= image || image_end - image < 64u64 { return no_elf() }
+    if elf64_u64(image, 0u64) & 0xffffffffu64 != 0x464c457fu64 { return no_elf() }
+    if (elf64_u64(image, 4u64) & 0xffu64) != 2u64 { return no_elf() }
+    if (elf64_u64(image, 18u64) & 0xffffu64) != 62u64 { return no_elf() }
+    let entry = elf64_u64(image, 24u64)
+    let phoff = elf64_u64(image, 32u64)
+    let phentsize = elf64_u64(image, 54u64) & 0xffffu64
+    let phnum = elf64_u64(image, 56u64) & 0xffffu64
+    if phentsize < 56u64 { return no_elf() }
+    let phdr = 0u64
+    for i in 0..phnum {
+        let ph = image + phoff + i * phentsize
+        if ph + 56u64 > image_end { return no_elf() }
+        let kind = elf64_u64(image, phoff + i * phentsize) & 0xffffffffu64
+        if kind == 6u64 { phdr = elf64_u64(image, phoff + i * phentsize + 16u64) }
+        if kind == 1u64 {
+            let offset = elf64_u64(image, phoff + i * phentsize + 8u64)
+            let vaddr = elf64_u64(image, phoff + i * phentsize + 16u64)
+            let filesz = elf64_u64(image, phoff + i * phentsize + 32u64)
+            let memsz = elf64_u64(image, phoff + i * phentsize + 40u64)
+            if filesz > memsz || image + offset + filesz > image_end { return no_elf() }
+            Mem.copy(vaddr, image + offset, filesz)
+            Mem.zero(vaddr + filesz, memsz - filesz)
+            let page = vaddr & PAGE_MASK
+            let page_end = (vaddr + memsz + 4095u64) & PAGE_MASK
+            while page < page_end {
+                if !Vmm.map_4k(mut vmm, mut pmm, page, page, PAGE_USER_RW) { return no_elf() }
+                page += 4096u64
+            }
+        }
+    }
+    ElfInfo { entry, phdr, phnum, phentsize, base: 0u64, end: 0u64, interp_offset: 0u64, interp_size: 0u64 }
+}
+
+priv fn map_stack(mut pmm: Pmm, mut vmm: Vmm, stack_base: u64) -> bool needs { Mem } {
+    map_anonymous(mut pmm, mut vmm, stack_base, 4u64 * 4096u64)
+}
+
+/// Construct the Linux initial stack expected by the static musl scheduler witness.
 priv fn init_user_stack(stack_top: u64, phdr: u64, phnum: u64, phentsize: u64) -> u64 needs { Mem } {
     let rsp = stack_top - 0x200u64
     let random = stack_top - 0x20u64
@@ -36,71 +402,53 @@ priv fn init_user_stack(stack_top: u64, phdr: u64, phnum: u64, phentsize: u64) -
     rsp
 }
 
-priv fn load_image(mut pmm: Pmm, mut vmm: Vmm, image: u64, image_end: u64) -> ImageInfo needs { Mem } {
-    if image_end <= image || image_end - image < 64u64 { return no_image() }
-    if elf64_u64(image, 0u64) & 0xffffffffu64 != 0x464c457fu64 { return no_image() }
-    if (elf64_u64(image, 4u64) & 0xffu64) != 2u64 { return no_image() }
-    if (elf64_u64(image, 18u64) & 0xffffu64) != 62u64 { return no_image() }
-    let entry = elf64_u64(image, 24u64)
-    let phoff = elf64_u64(image, 32u64)
-    let phentsize = elf64_u64(image, 54u64) & 0xffffu64
-    let phnum = elf64_u64(image, 56u64) & 0xffffu64
-    if phentsize < 56u64 { return no_image() }
-    let phdr = 0u64
-    for i in 0..phnum {
-        let ph = image + phoff + i * phentsize
-        if ph + 56u64 > image_end { return no_image() }
-        let kind = elf64_u64(image, phoff + i * phentsize) & 0xffffffffu64
-        if kind == 6u64 {
-            phdr = elf64_u64(image, phoff + i * phentsize + 16u64)
-        }
-        if kind == 1u64 {
-            let offset = elf64_u64(image, phoff + i * phentsize + 8u64)
-            let vaddr = elf64_u64(image, phoff + i * phentsize + 16u64)
-            let filesz = elf64_u64(image, phoff + i * phentsize + 32u64)
-            let memsz = elf64_u64(image, phoff + i * phentsize + 40u64)
-            if filesz > memsz || image + offset + filesz > image_end { return no_image() }
-            Mem.copy(vaddr, image + offset, filesz)
-            Mem.zero(vaddr + filesz, memsz - filesz)
-            let page = vaddr & 0xfffffffffffff000u64
-            let page_end = (vaddr + memsz + 4095u64) & 0xfffffffffffff000u64
-            while page < page_end {
-                if !Vmm.map_4k(mut vmm, mut pmm, page, page, 7u64) { return no_image() }
-                page += PMM_PAGE_BYTES
-            }
-        }
-    }
-    ImageInfo { entry, phdr, phnum, phentsize }
-}
-
-priv fn map_stack(mut pmm: Pmm, mut vmm: Vmm, stack_base: u64) -> bool needs { Mem } {
-    for i in 0..4u64 {
-        let page = pmm.alloc_page()
-        if page == 0u64 { return false }
-        Mem.zero(page, PMM_PAGE_BYTES)
-        if !Vmm.map_4k(mut vmm, mut pmm, stack_base + i * PMM_PAGE_BYTES, page, 7u64) { return false }
-    }
-    true
-}
-
-/// Load two fixed-address musl ET_EXEC images into independent address spaces. Each task uses the
-/// same virtual stack range with different physical pages; scheduler_start enters the first task.
-pub fn load_init(mut pmm: Pmm) -> u64 needs { Mem } {
+/// Load bash and its PT_INTERP into task 0, retain the static musl task as task 1, persist PMM,
+/// and enter the scheduler. The interpreter entry is task 0's entry; AT_ENTRY remains bash's.
+pub fn load_init(mut pmm: Pmm) -> u64 needs { Hal, Mem, Io } {
+    let bash_fd = vfs_open_slice(b"/usr/bin/bash")
+    loader_stage(b"bash fd=", bash_fd)
+    if bash_fd >= 0xfffffffffffff000u64 { return 0u64 }
+    let bash_ino = vfs_fd_inode(bash_fd)
+    loader_stage(b"bash ino=", bash_ino)
     let vmm0 = Vmm.new_isolated(mut pmm)
     if !Vmm.is_valid(vmm0) { return 0u64 }
-    let info0 = load_image(mut pmm, mut vmm0, Mem.musl_image0_start(), Mem.musl_image0_end())
-    if info0.entry == 0u64 || !map_stack(mut pmm, mut vmm0, 0x500000u64) { return 0u64 }
-    Vmm.switch(vmm0)
-    let stack0 = init_user_stack(0x504000u64, info0.phdr, info0.phnum, info0.phentsize)
+    let main = load_elf(bash_ino, BASH_BASE, mut pmm, mut vmm0)
+    loader_stage(b"main entry=", main.entry)
+    loader_stage(b"main interp=", main.interp_size)
+    if main.entry == 0u64 || main.interp_size == 0u64 { return 0u64 }
 
+    let path = Io.state() + INTERP_PATH
+    let path_want = if main.interp_size < INTERP_PATH_BYTES - 1u64 { main.interp_size } else { INTERP_PATH_BYTES - 1u64 }
+    let path_len = rootfs_read_inode(bash_ino, main.interp_offset, path, path_want)
+    loader_stage(b"interp path len=", path_len)
+    if path_len != main.interp_size || path_len >= INTERP_PATH_BYTES - 1u64 { return 0u64 }
+    Mem.write8(path + path_len, 0u64)
+    let interp_fd = vfs_open_addr(path)
+    loader_stage(b"interp fd=", interp_fd)
+    if interp_fd >= 0xfffffffffffff000u64 { return 0u64 }
+    let interp_ino = vfs_fd_inode(interp_fd)
+    let interpreter = load_elf(interp_ino, INTERP_BASE, mut pmm, mut vmm0)
+    loader_stage(b"interp entry=", interpreter.entry)
+    if interpreter.entry == 0u64 || !map_stack(mut pmm, mut vmm0, BASH_STACK_BASE) { return 0u64 }
+    loader_stage(b"bash stack mapped", 1u64)
+    let _ = vfs_fd_close(bash_fd)
+    let _ = vfs_fd_close(interp_fd)
+
+    // The second task remains the original static musl program for preemption verification.
     let vmm1 = Vmm.new_isolated(mut pmm)
     if !Vmm.is_valid(vmm1) { return 0u64 }
     let info1 = load_image(mut pmm, mut vmm1, Mem.musl_image1_start(), Mem.musl_image1_end())
+    loader_stage(b"witness entry=", info1.entry)
     if info1.entry == 0u64 || !map_stack(mut pmm, mut vmm1, 0x500000u64) { return 0u64 }
     Vmm.switch(vmm1)
     let stack1 = init_user_stack(0x504000u64, info1.phdr, info1.phnum, info1.phentsize)
 
+    mm_init(Vmm.cr3(vmm0), main.end, MMAP_BASE)
+    mm_init(Vmm.cr3(vmm1), 0x2100000u64, MMAP_BASE)
     Vmm.switch(vmm0)
-    Mem.scheduler_start(info0.entry, stack0, Vmm.cr3(vmm0), info1.entry, stack1, Vmm.cr3(vmm1))
-    info0.entry
+    let stack0 = init_bash_stack(main, interpreter.base)
+    pmm.save(Io.state() + PMM_STATE_OFFSET)
+    loader_stage(b"starting scheduler", interpreter.entry)
+    Mem.scheduler_start(interpreter.entry, stack0, Vmm.cr3(vmm0), info1.entry, stack1, Vmm.cr3(vmm1))
+    interpreter.entry
 }

@@ -6,6 +6,7 @@ extern service Hal {
     fn serial_init() = "k_serial_init"
     fn serial_write(fd: u64, data: [u8], len: u64) -> u64 = "k_serial_write"
     fn serial_write_ptr(fd: u64, addr: u64, len: u64) -> u64 = "k_serial_write_ptr"
+    fn serial_write_addr(fd: u64, addr: u64, len: u64) -> u64 = "k_serial_write_addr"
     fn halt(code: u64) = "k_halt"
     fn trigger_de() = "k_trigger_de"
     fn trigger_pf() = "k_trigger_pf"
@@ -15,28 +16,7 @@ extern service Hal {
 
 /// Linux x86-64 syscall numbers used by the first userspace ABI. The dispatcher deliberately
 /// lives in Blood so syscall policy and error values are testable without the platform layer.
-@export("kernel_syscall") pub fn kernel_syscall(number: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 needs { Hal } {
-    if number == 1u64 {
-        // write(fd, buf, count)
-        return Hal.serial_write_ptr(arg0, arg1, arg2)
-    }
-    if number == 60u64 || number == 231u64 {
-        // The assembly syscall epilogue retires the current task and activates another one.
-        return 0u64
-    }
-    if number == 158u64 && arg0 == 0x1002u64 {
-        // arch_prctl(ARCH_SET_FS, base), required by musl TLS setup.
-        Hal.set_fs_base(arg1)
-        return 0u64
-    }
-    if number == 218u64 {
-        // set_tid_address: one single-threaded task has TID 1 in this bring-up.
-        return 1u64
-    }
-    0xffffffffffffffffu64 // -ENOSYS
-}
-
-@export("blood_kernel_main") pub fn blood_kernel_main() -> u64 needs { Hal, Mem } {
+@export("blood_kernel_main") pub fn blood_kernel_main() -> u64 needs { Hal, Mem, Io } {
     Hal.serial_init()
     let banner = b"blood-os microkernel\n"
     Hal.serial_write(1u64, banner, banner.len)
@@ -88,10 +68,56 @@ extern service Hal {
     }
     let memory_ok = b"pmm/vmm ok\n"
     Hal.serial_write(1u64, memory_ok, memory_ok.len)
+    if virtio_init() {
+        if rootfs_mount() {
+            vfs_init()
+            let root_ok = b"rootfs ext2 ok\n"
+            Hal.serial_write(1u64, root_ok, root_ok.len)
+            let rino = rootfs_inode(2u64)
+            let dbg1 = b"root mode="
+            Hal.serial_write(1u64, dbg1, dbg1.len)
+            let _ = write_decimal(rino.mode)
+            let dbg2 = b" size="
+            Hal.serial_write(1u64, dbg2, dbg2.len)
+            let _ = write_decimal(rino.size)
+            let dbg3 = b" b0="
+            Hal.serial_write(1u64, dbg3, dbg3.len)
+            let _ = write_decimal(rootfs_inode_block(2u64, 0u64))
+            let nl0 = b"\n"
+            Hal.serial_write(1u64, nl0, nl0.len)
+            let usr_ino = rootfs_lookup(2u64, b"usr")
+            let dbg4 = b"usr ino="
+            Hal.serial_write(1u64, dbg4, dbg4.len)
+            let _ = write_decimal(usr_ino)
+            Hal.serial_write(1u64, nl0, nl0.len)
+            let bash_ino = vfs_lookup_slice(b"/usr/bin/bash")
+            let found = b"bash inode="
+            Hal.serial_write(1u64, found, found.len)
+            let _ = write_decimal(bash_ino)
+            let nl = b"\n"
+            Hal.serial_write(1u64, nl, nl.len)
+            if bash_ino != 0u64 {
+                let io_state = virtio_state_addr()
+                let first = rootfs_read_inode(bash_ino, 0u64, io_state + 8192u64, 8u64)
+                let hdr_bad = if first != 8u64 || Mem.read32(io_state + 8192u64) != 0x464c457fu64 { 1u64 } else { 0u64 }
+                if hdr_bad != 0u64 {
+                    let fail = b"bash ELF magic failure\n"
+                    Hal.serial_write(2u64, fail, fail.len)
+                    Hal.halt(1u64)
+                }
+                let elf_ok = b"bash ELF ok\n"
+                Hal.serial_write(1u64, elf_ok, elf_ok.len)
+            }
+        } else {
+            let mount_bad = b"rootfs mount failure\n"
+            Hal.serial_write(2u64, mount_bad, mount_bad.len)
+            Hal.halt(1u64)
+        }
+    }
     Hal.pit_init()
 
-    let missing = kernel_syscall(999u64, 0u64, 0u64, 0u64)
-    if missing != 0xffffffffffffffffu64 {
+    let missing = kernel_syscall_values(999u64, 0u64, 0u64, 0u64)
+    if missing != 0xffffffffffffffd8u64 {
         let bad = b"syscall dispatcher failure\n"
         Hal.serial_write(2u64, bad, bad.len)
         Hal.halt(1u64)

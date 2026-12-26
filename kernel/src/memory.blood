@@ -11,9 +11,16 @@ extern service Mem {
     fn pd_addr() -> u64 = "k_pd_addr"
     fn read64(addr: u64) -> u64 = "k_mem_read64"
     fn write64(addr: u64, value: u64) = "k_mem_write64"
+    fn read32(addr: u64) -> u64 = "k_read32"
+    fn write32(addr: u64, value: u64) = "k_write32"
+    fn read16(addr: u64) -> u64 = "k_read16"
+    fn write16(addr: u64, value: u64) = "k_write16"
+    fn read8(addr: u64) -> u64 = "k_read8"
+    fn write8(addr: u64, value: u64) = "k_write8"
     fn copy(dst: u64, src: u64, len: u64) = "k_mem_copy"
     fn zero(dst: u64, len: u64) = "k_mem_zero"
     fn cr3_write(addr: u64) = "k_cr3_write"
+    fn cr3_read() -> u64 = "k_cr3_read"
     fn invlpg(addr: u64) = "k_invlpg"
     fn user_image_start() -> u64 = "k_user_image_start"
     fn user_image_end() -> u64 = "k_user_image_end"
@@ -27,6 +34,7 @@ extern service Mem {
 
 pub const PMM_PAGE_BYTES: u64 = 4096
 pub const PMM_MAX_PAGES: u64 = 32768
+pub const PMM_STATE_OFFSET: u64 = 32768
 priv const PMM_BITS: [u8; 8] = [1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8]
 priv const VMM_ADDR_MASK: u64 = 0x000ffffffffff000
 
@@ -73,6 +81,38 @@ pub fn Pmm.new(total_bytes: u64, reserved_bytes: u64) -> Pmm {
 
 pub fn Pmm.free_count(p: Pmm) -> u64 { p.free_pages }
 
+/// Persist the allocator in the kernel state area. The state argument is the base of
+/// kernel_state; PMM_STATE_OFFSET keeps this allocator separate from the other subsystems.
+pub fn Pmm.save(p: Pmm, state: u64) needs { Mem } {
+    let base = state + PMM_STATE_OFFSET
+    Mem.write64(base, p.page_count)
+    Mem.write64(base + 8u64, p.reserved_pages)
+    Mem.write64(base + 16u64, p.free_pages)
+    Mem.write64(base + 24u64, p.next_hint)
+    for i in 0..4096u64 {
+        Mem.write8(base + 64u64 + i, p.bitmap[i].to_u64())
+    }
+}
+
+priv fn Pmm.load_bitmap(mut p: Pmm, base: u64) needs { Mem } {
+    for i in 0..4096u64 {
+        p.bitmap[i] = Mem.read8(base + 64u64 + i).to_u8()
+    }
+}
+
+pub fn Pmm.load(state: u64) -> Pmm needs { Mem } {
+    let base = state + PMM_STATE_OFFSET
+    let p = Pmm {
+        bitmap: [0u8; 4096],
+        page_count: Mem.read64(base),
+        reserved_pages: Mem.read64(base + 8u64),
+        free_pages: Mem.read64(base + 16u64),
+        next_hint: Mem.read64(base + 24u64),
+    }
+    p.load_bitmap(base)
+    p
+}
+
 /// Allocate one physical page, returning its address or zero on exhaustion. Page zero is never
 /// returned because the kernel reserves the low memory containing its image and boot tables.
 pub fn Pmm.alloc_page(mut p: Pmm) -> u64 {
@@ -115,6 +155,10 @@ pub fn Vmm.new() -> Vmm needs { Mem } {
     Vmm { pml4: Mem.pml4_addr(), pdpt: Mem.pdpt_addr(), pd: Mem.pd_addr(), pt: 0u64 }
 }
 
+pub fn Vmm.current() -> Vmm needs { Mem } {
+    Vmm { pml4: Mem.cr3_read(), pdpt: 0u64, pd: 0u64, pt: 0u64 }
+}
+
 /// Clone the boot's supervisor identity mappings into a fresh task address space. User mappings
 /// are added afterwards, so one task cannot access another task's user pages through CR3.
 pub fn Vmm.new_isolated(mut pmm: Pmm) -> Vmm needs { Mem } {
@@ -128,7 +172,15 @@ pub fn Vmm.new_isolated(mut pmm: Pmm) -> Vmm needs { Mem } {
     Mem.zero(pdpt, PMM_PAGE_BYTES)
     Mem.zero(pd, PMM_PAGE_BYTES)
     Mem.write64(pml4, (pdpt & VMM_ADDR_MASK) | 3u64)
+
+    // MMIO and other boot PDPT mappings remain shared; only PDPT[0] gets a private PD.
+    let boot_pdpt = Mem.pdpt_addr()
+    for i in 0..512u64 {
+        let entry = Mem.read64(boot_pdpt + i * 8u64)
+        Mem.write64(pdpt + i * 8u64, entry)
+    }
     Mem.write64(pdpt, (pd & VMM_ADDR_MASK) | 3u64)
+
     let boot_pd = Mem.pd_addr()
     for i in 0..512u64 {
         let entry = Mem.read64(boot_pd + i * 8u64)
@@ -140,40 +192,109 @@ pub fn Vmm.new_isolated(mut pmm: Pmm) -> Vmm needs { Mem } {
 pub fn Vmm.is_valid(v: Vmm) -> bool { v.pml4 != 0u64 }
 pub fn Vmm.cr3(v: Vmm) -> u64 { v.pml4 }
 
-/// Map `virtual` to `physical` with 4 KiB granularity. The boot PD uses 2 MiB pages; replacing
-/// one with a PT preserves identity mappings for the rest of that 2 MiB region.
+/// Map `virtual` to `physical` with 4 KiB granularity. Missing table levels are allocated on
+/// demand. Replacing a 2 MiB page preserves the rest of its identity mapping in a new PT.
 pub fn Vmm.map_4k(mut v: Vmm, mut pmm: Pmm, virtual: u64, physical: u64, flags: u64) -> bool needs { Mem } {
+    if !Vmm.is_valid(v) { return false }
+    let pml4_index = (virtual >> 39u64) & 511u64
+    let pdpt_index = (virtual >> 30u64) & 511u64
+    let pd_index = (virtual >> 21u64) & 511u64
+    let pt_index = (virtual >> 12u64) & 511u64
+
+    let pml4_entry = Mem.read64(v.pml4 + pml4_index * 8u64)
+    if pml4_entry & 1u64 == 0u64 {
+        let new_pdpt = pmm.alloc_page()
+        if new_pdpt == 0u64 { return false }
+        Mem.zero(new_pdpt, PMM_PAGE_BYTES)
+        let entry = (new_pdpt & VMM_ADDR_MASK) | 3u64 | (flags & 4u64)
+        Mem.write64(v.pml4 + pml4_index * 8u64, entry)
+    }
+
+    let pml4_entry = Mem.read64(v.pml4 + pml4_index * 8u64)
+    let pdpt = pml4_entry & VMM_ADDR_MASK
+    if pdpt == 0u64 { return false }
+    let pdpt_entry = Mem.read64(pdpt + pdpt_index * 8u64)
+    if pdpt_entry & 1u64 == 0u64 {
+        let new_pd = pmm.alloc_page()
+        if new_pd == 0u64 { return false }
+        Mem.zero(new_pd, PMM_PAGE_BYTES)
+        let entry = (new_pd & VMM_ADDR_MASK) | 3u64 | (flags & 4u64)
+        Mem.write64(pdpt + pdpt_index * 8u64, entry)
+    }
+
+    let pdpt_entry = Mem.read64(pdpt + pdpt_index * 8u64)
+    let pd = pdpt_entry & VMM_ADDR_MASK
+    if pd == 0u64 { return false }
+    let pd_entry = Mem.read64(pd + pd_index * 8u64)
+    if pd_entry & 0x80u64 != 0u64 || pd_entry & 1u64 == 0u64 || (pd_entry & VMM_ADDR_MASK) == 0u64 {
+        let new_pt = pmm.alloc_page()
+        if new_pt == 0u64 { return false }
+        Mem.zero(new_pt, PMM_PAGE_BYTES)
+        if pd_entry & 0x81u64 == 0x81u64 {
+            let base = pd_entry & 0x000fffffe00000u64
+            let leaf_flags = pd_entry & 0x8000000000000f7fu64
+            for i in 0..512u64 {
+                let entry = (base + i * PMM_PAGE_BYTES) | leaf_flags
+                Mem.write64(new_pt + i * 8u64, entry)
+            }
+        }
+        let entry = (new_pt & VMM_ADDR_MASK) | 3u64 | (flags & 4u64)
+        Mem.write64(pd + pd_index * 8u64, entry)
+    }
+
+    let pd_entry = Mem.read64(pd + pd_index * 8u64)
+    let pt = pd_entry & VMM_ADDR_MASK
+    if pt == 0u64 { return false }
+    if flags & 4u64 != 0u64 {
+        Mem.write64(v.pml4 + pml4_index * 8u64, pml4_entry | 4u64)
+        Mem.write64(pdpt + pdpt_index * 8u64, pdpt_entry | 4u64)
+        Mem.write64(pd + pd_index * 8u64, pd_entry | 4u64)
+    }
+    v.pt = pt
+    Mem.write64(pt + pt_index * 8u64, (physical & VMM_ADDR_MASK) | flags)
+    true
+}
+
+/// Return the address of a present 4 KiB leaf, or zero for absent/non-4KiB mappings.
+priv fn Vmm.leaf_addr(v: Vmm, virtual: u64) -> u64 needs { Mem } {
+    if v.pml4 == 0u64 { return 0u64 }
     let pml4_index = (virtual >> 39u64) & 511u64
     let pdpt_index = (virtual >> 30u64) & 511u64
     let pd_index = (virtual >> 21u64) & 511u64
     let pt_index = (virtual >> 12u64) & 511u64
     let pml4_entry = Mem.read64(v.pml4 + pml4_index * 8u64)
-    if pml4_entry & 1u64 == 0u64 { return false }
+    if pml4_entry & 1u64 == 0u64 { return 0u64 }
     let pdpt = pml4_entry & VMM_ADDR_MASK
+    if pdpt == 0u64 { return 0u64 }
     let pdpt_entry = Mem.read64(pdpt + pdpt_index * 8u64)
-    if pdpt_entry & 1u64 == 0u64 { return false }
+    if pdpt_entry & 1u64 == 0u64 { return 0u64 }
     let pd = pdpt_entry & VMM_ADDR_MASK
+    if pd == 0u64 { return 0u64 }
     let pd_entry = Mem.read64(pd + pd_index * 8u64)
+    if pd_entry & 1u64 == 0u64 || pd_entry & 0x80u64 != 0u64 { return 0u64 }
     let pt = pd_entry & VMM_ADDR_MASK
-    if pd_entry & 0x80u64 != 0u64 || pd_entry & 1u64 == 0u64 || pt == 0u64 {
-        pt = pmm.alloc_page()
-        if pt == 0u64 { return false }
-        if pd_entry & 0x80u64 != 0u64 {
-            for i in 0..512u64 {
-                let entry = ((pd_index * 512u64 + i) * PMM_PAGE_BYTES) | 3u64
-                Mem.write64(pt + i * 8u64, entry)
-            }
-        }
-        Mem.write64(pd + pd_index * 8u64, pt | 3u64)
-    }
-    if flags & 4u64 != 0u64 {
-        Mem.write64(v.pml4 + pml4_index * 8u64, pml4_entry | 4u64)
-        Mem.write64(pdpt + pdpt_index * 8u64, pdpt_entry | 4u64)
-        let current_pd = Mem.read64(pd + pd_index * 8u64)
-        Mem.write64(pd + pd_index * 8u64, current_pd | 4u64)
-    }
-    v.pt = pt
-    Mem.write64(pt + pt_index * 8u64, (physical & VMM_ADDR_MASK) | flags)
+    if pt == 0u64 { return 0u64 }
+    let leaf = pt + pt_index * 8u64
+    if Mem.read64(leaf) & 1u64 == 0u64 { return 0u64 }
+    leaf
+}
+
+pub fn Vmm.unmap_4k(mut v: Vmm, virtual: u64) -> u64 needs { Mem } {
+    let leaf = Vmm.leaf_addr(v, virtual)
+    if leaf == 0u64 { return 0u64 }
+    let entry = Mem.read64(leaf)
+    let physical = entry & VMM_ADDR_MASK
+    Mem.write64(leaf, 0u64)
+    Mem.invlpg(virtual)
+    physical
+}
+
+pub fn Vmm.protect_4k(mut v: Vmm, virtual: u64, flags: u64) -> bool needs { Mem } {
+    let leaf = Vmm.leaf_addr(v, virtual)
+    if leaf == 0u64 { return false }
+    let entry = Mem.read64(leaf)
+    Mem.write64(leaf, (entry & VMM_ADDR_MASK) | flags)
+    Mem.invlpg(virtual)
     true
 }
 

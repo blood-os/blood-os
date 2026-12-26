@@ -4,7 +4,7 @@ priv const DECIMAL_DIGITS: [u8; 10] = [48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8,
 
 /// Exception frames produced by boot.S contain `[vector, error, rip, cs, rflags, ...]`.
 /// The handler prints the vector and error in decimal, then halts for this bring-up stage.
-priv fn write_decimal(value: u64) -> u64 needs { Hal } {
+pub fn write_decimal(value: u64) -> u64 needs { Hal } {
     let digits: [u8; 20] = [0u8; 20]
     let index = 20u64
     let n = value

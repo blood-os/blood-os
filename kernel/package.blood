@@ -2,6 +2,9 @@ Package {
     name: "kernel"
     entry: "kernel.main"
     src: "src"
+    deps: [
+        Dep { name: "ext2", source: .Path { path: "../pkg/ext2" } },
+    ]
     ffi: Ffi {
         symbols: ["k_*", "blood_kernel_main", "kernel_syscall", "kernel_exception", "kernel_timer_tick"]
         none: Link {

@@ -1,0 +1,6 @@
+/// Pure-Blood ext2 on-disk format, image builder, and kernel-side reader.
+Package {
+    name: "ext2"
+    src: "."
+    caps: []
+}

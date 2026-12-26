@@ -1,0 +1,327 @@
+namespace kernel;
+
+/// Kernel-state storage reserved for the VFS. The ext2 backend keeps its own scratch area;
+/// these pages are used only while a path or a descriptor operation is in progress.
+pub const VFS_WORK: u64 = 8192
+pub const VFS_ALTERNATE: u64 = 12288
+pub const VFS_SYMLINK: u64 = 16384
+pub const VFS_FD_TABLE: u64 = 20480
+pub const VFS_PATH_MAX: u64 = 4095
+pub const VFS_PATH_BYTES: u64 = 4096
+pub const VFS_FD_COUNT: u64 = 64
+pub const VFS_FD_ENTRY_BYTES: u64 = 32
+pub const VFS_MAX_SYMLINKS: u64 = 16
+pub const VFS_STAT_BYTES: u64 = 128
+
+pub const VFS_FD_RESERVED: u64 = 1
+pub const VFS_EPERM: u64 = 1
+pub const VFS_ENOENT: u64 = 2
+pub const VFS_EIO: u64 = 5
+pub const VFS_EBADF: u64 = 9
+pub const VFS_EFAULT: u64 = 14
+pub const VFS_ENOTDIR: u64 = 20
+pub const VFS_EISDIR: u64 = 21
+pub const VFS_EINVAL: u64 = 22
+pub const VFS_EMFILE: u64 = 24
+pub const VFS_ENAMETOOLONG: u64 = 36
+pub const VFS_ELOOP: u64 = 40
+
+priv const VFS_ERROR_SIGN: u64 = 0x8000000000000000u64
+
+priv fn vfs_error(code: u64) -> u64 {
+    // Written this way rather than as 0 - code so the operation cannot underflow.
+    0xffffffffffffffffu64 - code + 1u64
+}
+
+priv fn vfs_is_error(value: u64) -> bool {
+    (value & VFS_ERROR_SIGN) != 0u64
+}
+
+priv fn vfs_work_addr() -> u64 needs { Io } {
+    Io.state() + VFS_WORK
+}
+
+priv fn vfs_alternate_addr() -> u64 needs { Io } {
+    Io.state() + VFS_ALTERNATE
+}
+
+priv fn vfs_symlink_addr() -> u64 needs { Io } {
+    Io.state() + VFS_SYMLINK
+}
+
+priv fn vfs_path_addr(use_alternate: bool) -> u64 needs { Io } {
+    if use_alternate { return vfs_alternate_addr() }
+    vfs_work_addr()
+}
+
+/// Initialize the descriptor table. Standard descriptors remain reserved and can never be
+/// allocated to a filesystem inode.
+pub fn vfs_init() needs { Io, Mem } {
+    let table = Io.state() + VFS_FD_TABLE
+    Mem.zero(table, VFS_FD_COUNT * VFS_FD_ENTRY_BYTES)
+    for fd in 0..3u64 {
+        let entry = table + fd * VFS_FD_ENTRY_BYTES
+        Mem.write64(entry, VFS_FD_RESERVED)
+        Mem.write64(entry + 24u64, VFS_FD_RESERVED)
+    }
+}
+
+priv fn vfs_fd_entry(fd: u64) -> u64 needs { Io } {
+    if fd >= VFS_FD_COUNT { return 0u64 }
+    Io.state() + VFS_FD_TABLE + fd * VFS_FD_ENTRY_BYTES
+}
+
+priv fn vfs_fd_usable(fd: u64) -> bool needs { Io, Mem } {
+    if fd < 3u64 || fd >= VFS_FD_COUNT { return false }
+    let entry = vfs_fd_entry(fd)
+    Mem.read64(entry) != 0u64 && Mem.read64(entry + 8u64) != 0u64
+}
+
+priv fn vfs_alloc_fd(ino: u64) -> u64 needs { Io, Mem } {
+    let table = Io.state() + VFS_FD_TABLE
+    for fd in 3..VFS_FD_COUNT {
+        let entry = table + fd * VFS_FD_ENTRY_BYTES
+        if Mem.read64(entry) == 0u64 {
+            Mem.write64(entry, 1u64)
+            Mem.write64(entry + 8u64, ino)
+            Mem.write64(entry + 16u64, 0u64)
+            Mem.write64(entry + 24u64, 0u64)
+            return fd
+        }
+    }
+    vfs_error(VFS_EMFILE)
+}
+
+/// Copy a short symlink from i_block, or read a block-backed symlink into the reserved target
+/// page. The returned value is the target length, or a negative errno.
+priv fn vfs_load_symlink(inode: ext2.Inode) -> u64 needs { Io, Mem } {
+    if inode.size == 0u64 { return vfs_error(VFS_ENOENT) }
+    if inode.size > VFS_PATH_MAX { return vfs_error(VFS_ENAMETOOLONG) }
+    let target = vfs_symlink_addr()
+    if inode.size < 60u64 {
+        // Fast ext2 symlinks keep their target in the inode's i_block array.
+        for i in 0..inode.size {
+            Mem.write8(target + i, Mem.read8(inode.block + ext2.INODE_BLOCK + i))
+        }
+    } else {
+        let got = rootfs_read_inode(inode.ino, 0u64, target, inode.size)
+        if vfs_is_error(got) { return got }
+        if got != inode.size { return vfs_error(VFS_EIO) }
+    }
+    Mem.write8(target + inode.size, 0u64)
+    inode.size
+}
+
+/// Resolve the path already copied to VFS_WORK. A negative errno is returned on failure; a
+/// successful result is always a nonzero ext2 inode number.
+priv fn vfs_resolve_work(path_len: u64) -> u64 needs { Io, Mem } {
+    if !rootfs_valid() { return vfs_error(VFS_EIO) }
+    if path_len == 0u64 { return vfs_error(VFS_ENOENT) }
+
+    let current = ext2.ROOT_INODE
+    let pos = 0u64
+    let current_len = path_len
+    let use_alternate = false
+    let symlink_count = 0u64
+    let trailing_slash = false
+
+    while true {
+        let path = vfs_path_addr(use_alternate)
+        while pos < current_len && Mem.read8(path + pos) == 47u64 {
+            pos += 1u64
+            trailing_slash = true
+        }
+        if pos >= current_len {
+            if trailing_slash {
+                let final_inode = rootfs_inode(current)
+                if final_inode.ino == 0u64 { return vfs_error(VFS_EIO) }
+                if !ext2.is_directory_mode(final_inode.mode) { return vfs_error(VFS_ENOTDIR) }
+            }
+            return current
+        }
+        trailing_slash = false
+
+        let start = pos
+        while pos < current_len && Mem.read8(path + pos) != 47u64 {
+            pos += 1u64
+        }
+        let component_len = pos - start
+        if component_len == 0u64 || component_len > 255u64 {
+            return vfs_error(VFS_ENAMETOOLONG)
+        }
+
+        // rootfs_lookup_raw uses this same state buffer as its stable name copy.
+        let component = Io.state() + STATE_PATH_BUF
+        for i in 0..component_len {
+            Mem.write8(component + i, Mem.read8(path + start + i))
+        }
+
+        let parent = current
+        let child = rootfs_lookup_raw(parent, component, component_len)
+        if child == 0u64 {
+            let parent_inode = rootfs_inode(parent)
+            if parent_inode.ino == 0u64 { return vfs_error(VFS_EIO) }
+            if !ext2.is_directory_mode(parent_inode.mode) { return vfs_error(VFS_ENOTDIR) }
+            return vfs_error(VFS_ENOENT)
+        }
+        let child_inode = rootfs_inode(child)
+        if child_inode.ino == 0u64 { return vfs_error(VFS_EIO) }
+
+        if ext2.is_symlink_mode(child_inode.mode) {
+            symlink_count += 1u64
+            if symlink_count > VFS_MAX_SYMLINKS { return vfs_error(VFS_ELOOP) }
+            let target_len = vfs_load_symlink(child_inode)
+            if vfs_is_error(target_len) { return target_len }
+
+            // pos still points at the slash (or end) following the symlink component.
+            // Append that suffix to the target, using the other path page as destination.
+            let remaining_len = current_len - pos
+            let new_len = target_len + remaining_len
+            if new_len > VFS_PATH_MAX { return vfs_error(VFS_ENAMETOOLONG) }
+            let target = vfs_symlink_addr()
+            let absolute = Mem.read8(target) == 47u64
+            let destination = if use_alternate { vfs_work_addr() } else { vfs_alternate_addr() }
+            for i in 0..target_len {
+                Mem.write8(destination + i, Mem.read8(target + i))
+            }
+            for i in 0..remaining_len {
+                Mem.write8(destination + target_len + i, Mem.read8(path + pos + i))
+            }
+            Mem.write8(destination + new_len, 0u64)
+
+            // Relative targets are resolved from the directory containing the symlink, not
+            // from the symlink inode itself. Absolute targets start at the ext2 root.
+            if absolute { current = ext2.ROOT_INODE } else { current = parent }
+            current_len = new_len
+            pos = 0u64
+            use_alternate = !use_alternate
+            trailing_slash = false
+            continue
+        }
+
+        current = child
+    }
+    vfs_error(VFS_EIO)
+}
+
+/// Look up a slice without allocating a descriptor. All resolution failures collapse to inode
+/// zero, as required by the lookup API.
+pub fn vfs_lookup_slice(path: [u8]) -> u64 needs { Hal, Io, Mem } {
+    if path.len() > VFS_PATH_MAX { return 0u64 }
+    let dst = vfs_work_addr()
+    for i in 0..path.len() {
+        Mem.write8(dst + i, path[i].to_u64())
+    }
+    Mem.write8(dst + path.len(), 0u64)
+    let ino = vfs_resolve_work(path.len())
+    if vfs_is_error(ino) { return 0u64 }
+    ino
+}
+
+priv fn vfs_open_resolved(path_len: u64) -> u64 needs { Io, Mem } {
+    let ino = vfs_resolve_work(path_len)
+    if vfs_is_error(ino) { return ino }
+    if ino == 0u64 { return vfs_error(VFS_ENOENT) }
+    vfs_alloc_fd(ino)
+}
+
+pub fn vfs_open_slice(path: [u8]) -> u64 needs { Hal, Io, Mem } {
+    if path.len() > VFS_PATH_MAX { return vfs_error(VFS_ENAMETOOLONG) }
+    let dst = vfs_work_addr()
+    for i in 0..path.len() {
+        Mem.write8(dst + i, path[i].to_u64())
+    }
+    Mem.write8(dst + path.len(), 0u64)
+    vfs_open_resolved(path.len())
+}
+
+/// Open a NUL-terminated path in either user or kernel address space. At most 4095 path bytes
+/// are accepted; a missing terminator in the first 4096 bytes is ENAMETOOLONG.
+pub fn vfs_open_addr(addr: u64) -> u64 needs { Hal, Io, Mem } {
+    if addr == 0u64 { return vfs_error(VFS_EFAULT) }
+    let len = 0u64
+    while len < VFS_PATH_BYTES {
+        if Mem.read8(addr + len) == 0u64 { break }
+        len += 1u64
+    }
+    if len >= VFS_PATH_BYTES { return vfs_error(VFS_ENAMETOOLONG) }
+    let dst = vfs_work_addr()
+    for i in 0..len {
+        Mem.write8(dst + i, Mem.read8(addr + i))
+    }
+    Mem.write8(dst + len, 0u64)
+    vfs_open_resolved(len)
+}
+
+priv fn vfs_fd_read_at(fd: u64, offset: u64, dst: u64, len: u64, update: bool) -> u64 needs { Io, Mem } {
+    if !vfs_fd_usable(fd) { return vfs_error(VFS_EBADF) }
+    let entry = vfs_fd_entry(fd)
+    let ino = Mem.read64(entry + 8u64)
+    if !rootfs_valid() { return vfs_error(VFS_EIO) }
+    let inode = rootfs_inode(ino)
+    if inode.ino == 0u64 { return vfs_error(VFS_EIO) }
+    if ext2.is_directory_mode(inode.mode) { return vfs_error(VFS_EISDIR) }
+    if !ext2.is_regular_mode(inode.mode) { return vfs_error(VFS_EINVAL) }
+
+    let got = rootfs_read_inode(ino, offset, dst, len)
+    if vfs_is_error(got) { return got }
+    // A nonempty read within the inode that makes no progress is an I/O failure, not EOF.
+    if got == 0u64 && len > 0u64 && offset < inode.size { return vfs_error(VFS_EIO) }
+    if update { Mem.write64(entry + 16u64, offset + got) }
+    got
+}
+
+pub fn vfs_fd_read(fd: u64, dst: u64, len: u64) -> u64 needs { Io, Mem } {
+    if !vfs_fd_usable(fd) { return vfs_error(VFS_EBADF) }
+    let offset = Mem.read64(vfs_fd_entry(fd) + 16u64)
+    vfs_fd_read_at(fd, offset, dst, len, true)
+}
+
+pub fn vfs_fd_pread(fd: u64, offset: u64, dst: u64, len: u64) -> u64 needs { Io, Mem } {
+    vfs_fd_read_at(fd, offset, dst, len, false)
+}
+
+pub fn vfs_fd_close(fd: u64) -> u64 needs { Io, Mem } {
+    if !vfs_fd_usable(fd) { return vfs_error(VFS_EBADF) }
+    let entry = vfs_fd_entry(fd)
+    Mem.write64(entry, 0u64)
+    Mem.write64(entry + 8u64, 0u64)
+    Mem.write64(entry + 16u64, 0u64)
+    Mem.write64(entry + 24u64, 0u64)
+    0u64
+}
+
+/// Fill the musl x86_64 kstat layout. All timestamps and reserved bytes remain zero.
+pub fn vfs_fd_stat(fd: u64, out: u64) -> u64 needs { Io, Mem } {
+    if !vfs_fd_usable(fd) { return vfs_error(VFS_EBADF) }
+    let ino = Mem.read64(vfs_fd_entry(fd) + 8u64)
+    let inode = rootfs_inode(ino)
+    if inode.ino == 0u64 { return vfs_error(VFS_EIO) }
+
+    // Save every field before writing out, since out may be any raw kernel address.
+    let mode = inode.mode
+    let uid = Mem.read16(inode.block + INODE_UID)
+    let gid = Mem.read16(inode.block + INODE_GID)
+    let links = inode.links
+    let size = inode.size
+    let blocks = Mem.read32(inode.block + ext2.INODE_BLOCKS_512)
+
+    Mem.zero(out, VFS_STAT_BYTES)
+    Mem.write64(out, 0u64)                 // st_dev
+    Mem.write64(out + 8u64, inode.ino)     // st_ino
+    Mem.write64(out + 16u64, links)        // st_nlink
+    Mem.write32(out + 24u64, mode)         // st_mode
+    Mem.write32(out + 28u64, uid)          // st_uid
+    Mem.write32(out + 32u64, gid)          // st_gid
+    // out + 36 is pad0, already zero.
+    Mem.write64(out + 40u64, 0u64)         // st_rdev
+    Mem.write64(out + 48u64, size)         // st_size
+    Mem.write64(out + 56u64, 4096u64)      // st_blksize
+    Mem.write64(out + 64u64, blocks)       // st_blocks
+    0u64
+}
+
+pub fn vfs_fd_inode(fd: u64) -> u64 needs { Io, Mem } {
+    if !vfs_fd_usable(fd) { return 0u64 }
+    Mem.read64(vfs_fd_entry(fd) + 8u64)
+}

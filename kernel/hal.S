@@ -52,6 +52,14 @@ k_serial_write:
     jmp k_serial_write_ptr
 .size k_serial_write, .-k_serial_write
 
+/* Raw-address form for syscall buffers (all three arguments are scalar u64s). */
+.global k_serial_write_addr
+.type k_serial_write_addr, @function
+k_serial_write_addr:
+    mov %rdx, %rcx
+    jmp k_serial_write_ptr
+.size k_serial_write_addr, .-k_serial_write_addr
+
 .global k_halt
 .type k_halt, @function
 k_halt:
@@ -315,6 +323,13 @@ k_cr3_write:
     ret
 .size k_cr3_write, .-k_cr3_write
 
+.global k_cr3_read
+.type k_cr3_read, @function
+k_cr3_read:
+    mov %cr3, %rax
+    ret
+.size k_cr3_read, .-k_cr3_read
+
 .global k_invlpg
 .type k_invlpg, @function
 k_invlpg:
@@ -379,6 +394,83 @@ k_trigger_de:
     div %edx
     ret
 .size k_trigger_de, .-k_trigger_de
+
+.global k_mmio_read32
+.type k_mmio_read32, @function
+k_mmio_read32:
+    mov (%rdi), %eax
+    ret
+.size k_mmio_read32, .-k_mmio_read32
+
+.global k_mmio_write32
+.type k_mmio_write32, @function
+k_mmio_write32:
+    mov %esi, (%rdi)
+    ret
+.size k_mmio_write32, .-k_mmio_write32
+
+.global k_read8
+.type k_read8, @function
+k_read8:
+    movzbl (%rdi), %eax
+    ret
+.size k_read8, .-k_read8
+
+.global k_write8
+.type k_write8, @function
+k_write8:
+    mov %sil, (%rdi)
+    ret
+.size k_write8, .-k_write8
+
+.global k_read32
+.type k_read32, @function
+k_read32:
+    movl (%rdi), %eax
+    ret
+.size k_read32, .-k_read32
+
+.global k_read16
+.type k_read16, @function
+k_read16:
+    movzwl (%rdi), %eax
+    ret
+.size k_read16, .-k_read16
+
+.global k_write16
+.type k_write16, @function
+k_write16:
+    movw %si, (%rdi)
+    ret
+.size k_write16, .-k_write16
+
+.global k_write32
+.type k_write32, @function
+k_write32:
+    movl %esi, (%rdi)
+    ret
+.size k_write32, .-k_write32
+
+.global k_kernel_state
+.type k_kernel_state, @function
+k_kernel_state:
+    lea kernel_state(%rip), %rax
+    ret
+.size k_kernel_state, .-k_kernel_state
+
+.global k_virtio_ring
+.type k_virtio_ring, @function
+k_virtio_ring:
+    lea virtio_ring(%rip), %rax
+    ret
+.size k_virtio_ring, .-k_virtio_ring
+
+.global k_virtio_data
+.type k_virtio_data, @function
+k_virtio_data:
+    lea virtio_data(%rip), %rax
+    ret
+.size k_virtio_data, .-k_virtio_data
 
 .global k_trigger_pf
 .type k_trigger_pf, @function

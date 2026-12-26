@@ -89,6 +89,11 @@ _start:
     or $3, %eax
     mov %eax, (%edi)
     movl $0, 4(%edi)
+    /* PDPT[3] maps the 0xfe000000 virtio-mmio window for QEMU microvm. */
+    mov $mmio_pd, %eax
+    or $3, %eax
+    mov %eax, 24(%edi)
+    movl $0, 28(%edi)
     mov $pd, %edi
     xor %ecx, %ecx
 .Lpd_loop:
@@ -101,6 +106,21 @@ _start:
     inc %ecx
     cmp $512, %ecx
     jb .Lpd_loop
+    /* PDPT[3] covers 0xc0000000-0xffffffff; map 0xfe000000-0xffffffff at PD indices 496..511. */
+    mov $mmio_pd, %edi
+    add $3968, %edi
+    mov $0xfe000000, %eax
+    xor %ecx, %ecx
+.Lmmio_pd_loop:
+    mov %eax, %esi
+    or $0x83, %esi
+    mov %esi, (%edi)
+    movl $0, 4(%edi)
+    add $0x200000, %eax
+    add $8, %edi
+    inc %ecx
+    cmp $16, %ecx
+    jb .Lmmio_pd_loop
 
     mov $pml4, %eax
     mov %eax, %cr3
@@ -250,11 +270,8 @@ syscall_entry:
     push %r15
     mov %rsp, %rbp
     cld
-    mov 112(%rbp), %rdi
-    mov 72(%rbp), %rsi
-    mov 80(%rbp), %rdx
-    mov 88(%rbp), %rcx
     mov 112(%rbp), %r12
+    mov %rbp, %rdi
     call kernel_syscall
     mov %rax, 112(%rbp)
     mov %r12, %rax
@@ -333,6 +350,9 @@ pdpt:
 .global pd
 pd:
     .skip 4096
+.global mmio_pd
+mmio_pd:
+    .skip 4096
 
 .align 16
 idt:
@@ -354,5 +374,17 @@ user_rsp:
 .align 8
 pit_ticks:
     .quad 0
+.align 16
+.global kernel_state
+kernel_state:
+    .skip 131072
+.align 4096
+.global virtio_ring
+virtio_ring:
+    .skip 12288
+.align 4096
+.global virtio_data
+virtio_data:
+    .skip 8192
 
 .section .note.GNU-stack,"",@progbits

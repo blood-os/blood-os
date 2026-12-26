@@ -1,0 +1,148 @@
+namespace kernel;
+
+priv const ERR_NOSYS: u64 = 0xffffffffffffffd8
+priv const ERR_BADF: u64 = 0xfffffffffffffff7
+priv const ERR_INVAL: u64 = 0xffffffffffffffea
+
+/// The assembly entry passes its saved-register frame. Offsets are the pushes in boot.S:
+/// rax=112, rdi=72, rsi=80, rdx=88, r10=40, r8=56, r9=48.
+@export("kernel_syscall") pub fn kernel_syscall(frame: u64) -> u64 needs { Hal, Mem, Io } {
+    let number = Mem.read64(frame + 112u64)
+    let arg0 = Mem.read64(frame + 72u64)
+    let arg1 = Mem.read64(frame + 80u64)
+    let arg2 = Mem.read64(frame + 88u64)
+    let arg3 = Mem.read64(frame + 40u64)
+    let arg4 = Mem.read64(frame + 56u64)
+    let arg5 = Mem.read64(frame + 48u64)
+    dispatch(number, arg0, arg1, arg2, arg3, arg4, arg5)
+}
+
+/// Boot-time dispatcher check without constructing a fake assembly frame.
+pub fn kernel_syscall_values(number: u64, arg0: u64, arg1: u64, arg2: u64) -> u64 needs { Hal, Mem, Io } {
+    dispatch(number, arg0, arg1, arg2, 0u64, 0u64, 0u64)
+}
+
+priv fn trace_syscall(number: u64, arg0: u64, arg1: u64, arg2: u64) needs { Hal } {
+    if number == 1u64 { return }
+    let label = b"sys "
+    let _ = Hal.serial_write(2u64, label, label.len)
+    let _ = write_decimal(number)
+    let _ = Hal.serial_write(2u64, b" ", 1u64)
+    let _ = write_decimal(arg0)
+    let _ = Hal.serial_write(2u64, b" ", 1u64)
+    let _ = write_decimal(arg1)
+    let _ = Hal.serial_write(2u64, b" ", 1u64)
+    let _ = write_decimal(arg2)
+    let _ = Hal.serial_write(2u64, b"\n", 1u64)
+}
+
+priv fn dispatch(number: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> u64 needs { Hal, Mem, Io } {
+    trace_syscall(number, arg0, arg1, arg2)
+    if number == 0u64 {
+        // read(fd, buf, count). fd 0 is EOF until serial input lands.
+        if arg0 == 0u64 { return 0u64 }
+        if arg0 < 3u64 { return ERR_BADF }
+        return vfs_fd_read(arg0, arg1, arg2)
+    }
+    if number == 1u64 {
+        // write(fd, buf, count), initially the serial console for stdout/stderr.
+        if arg0 != 1u64 && arg0 != 2u64 { return ERR_BADF }
+        return Hal.serial_write_addr(arg0, arg1, arg2)
+    }
+    if number == 2u64 {
+        // open(path, flags, mode)
+        return vfs_open_addr(arg0)
+    }
+    if number == 3u64 {
+        return vfs_fd_close(arg0)
+    }
+    if number == 5u64 {
+        // fstat(fd, statbuf)
+        return vfs_fd_stat(arg0, arg1)
+    }
+    if number == 9u64 {
+        return mm_mmap(arg0, arg1, arg2, arg3, arg4, arg5)
+    }
+    if number == 10u64 {
+        return mm_mprotect(arg0, arg1, arg2)
+    }
+    if number == 11u64 {
+        return mm_munmap(arg0, arg1)
+    }
+    if number == 12u64 {
+        return mm_brk(arg0)
+    }
+    if number == 17u64 {
+        // pread64(fd, buf, count, offset)
+        if arg0 < 3u64 { return ERR_BADF }
+        return vfs_fd_pread(arg0, arg3, arg1, arg2)
+    }
+    if number == 72u64 {
+        // fcntl: musl uses F_SETFD after open(O_CLOEXEC). There are no asynchronous fd actions.
+        if arg1 == 1u64 || arg1 == 2u64 || arg1 == 3u64 { return 0u64 }
+        return ERR_INVAL
+    }
+    if number == 158u64 {
+        // arch_prctl(ARCH_SET_FS, base)
+        if arg0 == 0x1002u64 {
+            Hal.set_fs_base(arg1)
+            return 0u64
+        }
+        return ERR_INVAL
+    }
+    if number == 218u64 {
+        // set_tid_address: one single-threaded task has TID 1 in this bring-up.
+        return 1u64
+    }
+    if number == 60u64 || number == 231u64 {
+        // The assembly epilogue retires the current task and activates another one.
+        return 0u64
+    }
+    if number == 257u64 {
+        // openat(dirfd, path, flags, mode). Absolute paths are already VFS paths; relative
+        // paths are resolved from the root until per-process cwd lands.
+        return vfs_open_addr(arg1)
+    }
+    if number == 262u64 {
+        // newfstatat: the initial loader uses fstat; support AT_EMPTY_PATH as fstat.
+        if arg1 == 0u64 || Mem.read8(arg1) == 0u64 { return vfs_fd_stat(arg0, arg2) }
+        return ERR_INVAL
+    }
+    if number == 20u64 {
+        // writev(fd, iovec, count), used by musl stdio for console output.
+        if arg0 != 1u64 && arg0 != 2u64 { return ERR_BADF }
+        let total = 0u64
+        let i = 0u64
+        while i < arg2 {
+            let base = Mem.read64(arg1 + i * 16u64)
+            let len = Mem.read64(arg1 + i * 16u64 + 8u64)
+            let _ = Hal.serial_write_addr(arg0, base, len)
+            total += len
+            i += 1u64
+        }
+        return total
+    }
+    if number == 202u64 {
+        // Single-threaded futex fast path: no waiter can exist yet.
+        return 0u64
+    }
+    if number == 273u64 {
+        // set_robust_list is unnecessary until thread creation is implemented.
+        return 0u64
+    }
+    if number == 318u64 {
+        // getrandom: deterministic bring-up bytes, never claimed as cryptographic randomness.
+        let i = 0u64
+        while i < arg1 {
+            Mem.write8(arg0 + i, (i * 29u64 + 7u64) & 0xffu64)
+            i += 1u64
+        }
+        return arg1
+    }
+    let label = b"unhandled syscall: "
+    Hal.serial_write(2u64, label, label.len)
+    let _ = write_decimal(number)
+    let newline = b"\n"
+    Hal.serial_write(2u64, newline, newline.len)
+    ERR_NOSYS
+}

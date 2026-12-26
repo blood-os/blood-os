@@ -1,0 +1,229 @@
+/// Shared ext2 on-disk format definitions and codecs used by both the host image builder and
+/// the bare-metal kernel reader. Everything here is plain data and byte arithmetic so the
+/// package compiles under `none-x64` without a standard-library prelude.
+namespace ext2
+
+pub const SUPERBLOCK_OFFSET: u64 = 1024
+pub const SUPERBLOCK_SIZE: u64 = 1024
+pub const ROOT_INODE: u64 = 2
+pub const EXT2_MAGIC: u64 = 0xef53
+pub const EXT2_FT_REG_FILE: u64 = 1
+pub const EXT2_FT_DIR: u64 = 2
+pub const EXT2_FT_SYMLINK: u64 = 7
+pub const EXT2_NDIR_BLOCKS: u64 = 12
+pub const EXT2_IND_BLOCK: u64 = 12
+pub const EXT2_DIND_BLOCK: u64 = 13
+pub const EXT2_TIND_BLOCK: u64 = 14
+
+/// Superblock field offsets.
+pub const SB_INODES_COUNT: u64 = 0
+pub const SB_BLOCKS_COUNT: u64 = 4
+pub const SB_FREE_BLOCKS_COUNT: u64 = 12
+pub const SB_FREE_INODES_COUNT: u64 = 16
+pub const SB_FIRST_DATA_BLOCK: u64 = 20
+pub const SB_LOG_BLOCK_SIZE: u64 = 24
+pub const SB_BLOCKS_PER_GROUP: u64 = 32
+pub const SB_INODES_PER_GROUP: u64 = 40
+pub const SB_MAGIC: u64 = 56
+pub const SB_STATE: u64 = 58
+pub const SB_REV_LEVEL: u64 = 78
+pub const SB_FIRST_INO: u64 = 86
+pub const SB_INODE_SIZE: u64 = 88
+pub const SB_FEATURE_COMPAT: u64 = 96
+pub const SB_FEATURE_INCOMPAT: u64 = 100
+pub const SB_FEATURE_RO_COMPAT: u64 = 104
+
+/// Inode field offsets.
+pub const INODE_MODE: u64 = 0
+pub const INODE_SIZE: u64 = 4
+pub const INODE_MTIME: u64 = 8
+pub const INODE_CTIME: u64 = 12
+pub const INODE_ATIME: u64 = 16
+pub const INODE_LINKS: u64 = 26
+pub const INODE_BLOCKS_512: u64 = 28
+pub const INODE_BLOCK: u64 = 40
+pub const INODE_S_IFMT: u64 = 0xf000
+pub const INODE_S_IFREG: u64 = 0x8000
+pub const INODE_S_IFDIR: u64 = 0x4000
+pub const INODE_S_IFLNK: u64 = 0xa000
+
+/// Group descriptor offsets.
+pub const GD_BLOCK_BITMAP: u64 = 0
+pub const GD_INODE_BITMAP: u64 = 4
+pub const GD_INODE_TABLE: u64 = 8
+pub const GD_FREE_BLOCKS: u64 = 12
+pub const GD_FREE_INODES: u64 = 14
+pub const GD_USED_DIRS: u64 = 16
+
+/// Directory entry layout inside a block.
+pub const DIR_INODE: u64 = 0
+pub const DIR_REC_LEN: u64 = 4
+pub const DIR_NAME_LEN: u64 = 6
+pub const DIR_FILE_TYPE: u64 = 7
+pub const DIR_NAME: u64 = 8
+
+@derive(Copy)
+pub struct Superblock {
+    pub inodes_count: u64
+    pub blocks_count: u64
+    pub free_blocks_count: u64
+    pub free_inodes_count: u64
+    pub first_data_block: u64
+    pub log_block_size: u64
+    pub block_size: u64
+    pub blocks_per_group: u64
+    pub inodes_per_group: u64
+    pub inode_size: u64
+    pub first_ino: u64
+}
+
+@derive(Copy)
+pub struct Inode {
+    pub ino: u64
+    pub mode: u64
+    pub size: u64
+    pub links: u64
+    pub block: u64
+    pub blocks_512: u64 = 0
+}
+
+@derive(Copy)
+pub struct DirEntry {
+    pub ino: u64
+    pub rec_len: u64
+    pub name_offset: u64
+    pub name_len: u64
+    pub file_type: u64
+}
+
+pub fn read_u8(buf: [u8], at: u64) -> u64 {
+    if at >= buf.len() { return 0u64 }
+    buf[at].to_u64()
+}
+
+pub fn read_u16_le(buf: [u8], at: u64) -> u64 {
+    if at + 2u64 > buf.len() { return 0u64 }
+    buf[at].to_u64() | (buf[at + 1u64].to_u64() << 8u64)
+}
+
+pub fn read_u32_le(buf: [u8], at: u64) -> u64 {
+    if at + 4u64 > buf.len() { return 0u64 }
+    buf[at].to_u64() | (buf[at + 1u64].to_u64() << 8u64)
+        | (buf[at + 2u64].to_u64() << 16u64) | (buf[at + 3u64].to_u64() << 24u64)
+}
+
+pub fn read_u64_le(buf: [u8], at: u64) -> u64 {
+    if at + 8u64 > buf.len() { return 0u64 }
+    read_u32_le(buf, at) | (read_u32_le(buf, at + 4u64) << 32u64)
+}
+
+pub fn write_u16_le(mut buf: [u8], at: u64, value: u64) {
+    if at + 2u64 > buf.len() { return }
+    buf[at] = (value & 0xffu64).to_u8()
+    buf[at + 1u64] = ((value >> 8u64) & 0xffu64).to_u8()
+}
+
+pub fn write_u32_le(mut buf: [u8], at: u64, value: u64) {
+    if at + 4u64 > buf.len() { return }
+    buf[at] = (value & 0xffu64).to_u8()
+    buf[at + 1u64] = ((value >> 8u64) & 0xffu64).to_u8()
+    buf[at + 2u64] = ((value >> 16u64) & 0xffu64).to_u8()
+    buf[at + 3u64] = ((value >> 24u64) & 0xffu64).to_u8()
+}
+
+pub fn write_u64_le(mut buf: [u8], at: u64, value: u64) {
+    if at + 8u64 > buf.len() { return }
+    write_u32_le(mut buf, at, value & 0xffffffffu64)
+    write_u32_le(mut buf, at + 4u64, value >> 32u64)
+}
+
+pub fn valid_superblock_magic(raw: [u8]) -> bool {
+    raw.len() >= SUPERBLOCK_SIZE && read_u16_le(raw, SB_MAGIC) == EXT2_MAGIC
+}
+
+pub fn decode_log_block_size(raw: [u8]) -> u64 {
+    let log_block_size = read_u32_le(raw, SB_LOG_BLOCK_SIZE)
+    if log_block_size > 6u64 { return 0u64 }
+    1024u64 << log_block_size
+}
+
+/// Encode the supported ext2 superblock fields into a caller-owned 1024-byte buffer.
+pub fn encode_superblock(mut raw: [u8], sb: Superblock) {
+    if raw.len() < SUPERBLOCK_SIZE { return }
+    write_u32_le(mut raw, SB_INODES_COUNT, sb.inodes_count)
+    write_u32_le(mut raw, SB_BLOCKS_COUNT, sb.blocks_count)
+    write_u32_le(mut raw, SB_FREE_BLOCKS_COUNT, sb.free_blocks_count)
+    write_u32_le(mut raw, SB_FREE_INODES_COUNT, sb.free_inodes_count)
+    write_u32_le(mut raw, SB_FIRST_DATA_BLOCK, sb.first_data_block)
+    write_u32_le(mut raw, SB_LOG_BLOCK_SIZE, sb.log_block_size)
+    write_u32_le(mut raw, SB_LOG_BLOCK_SIZE + 4u64, sb.log_block_size)
+    write_u32_le(mut raw, SB_BLOCKS_PER_GROUP, sb.blocks_per_group)
+    write_u32_le(mut raw, SB_INODES_PER_GROUP, sb.inodes_per_group)
+    write_u16_le(mut raw, SB_MAGIC, EXT2_MAGIC)
+    write_u16_le(mut raw, SB_STATE, 1u64)
+    write_u16_le(mut raw, SB_STATE + 2u64, 1u64)
+    write_u32_le(mut raw, SB_REV_LEVEL, 1u64)
+    write_u16_le(mut raw, SB_FIRST_INO, sb.first_ino)
+    write_u16_le(mut raw, SB_INODE_SIZE, sb.inode_size)
+}
+
+pub fn group_desc_table_offset(block_size: u64) -> u64 {
+    if block_size == 1024u64 { 2048u64 } else { block_size }
+}
+
+pub fn inode_table_block(gd_raw: [u8], group: u64) -> u64 {
+    read_u32_le(gd_raw, group * 32u64 + GD_INODE_TABLE)
+}
+
+pub fn encode_inode(mut raw: [u8], inode: Inode) {
+    if raw.len() < 128u64 { return }
+    write_u16_le(mut raw, INODE_MODE, inode.mode)
+    write_u32_le(mut raw, INODE_SIZE, inode.size)
+    write_u32_le(mut raw, INODE_BLOCKS_512, inode.blocks_512)
+    write_u16_le(mut raw, INODE_LINKS, inode.links)
+}
+
+/// Write one 32-bit block pointer into the inode's 15-entry block array.
+pub fn encode_inode_block(mut raw: [u8], index: u64, block: u64) {
+    if raw.len() < 128u64 || index >= 15u64 { return }
+    write_u32_le(mut raw, INODE_BLOCK + index * 4u64, block)
+}
+
+pub fn inode_block_pointer(raw: [u8], index: u64) -> u64 {
+    if index >= 15u64 { return 0u64 }
+    read_u32_le(raw, INODE_BLOCK + index * 4u64)
+}
+
+/// One directory record: inode, total record length, name length, file type and name bytes.
+pub fn encode_dir_entry(mut block: [u8], at: u64, ino: u64, rec_len: u64, file_type: u64, name: [u8]) {
+    if at + DIR_NAME > block.len() { return }
+    write_u32_le(mut block, at + DIR_INODE, ino)
+    write_u16_le(mut block, at + DIR_REC_LEN, rec_len)
+    write_u16_le(mut block, at + DIR_NAME_LEN, name.len())
+    block[at + DIR_FILE_TYPE] = file_type.to_u8()
+    for i in 0..name.len() {
+        if at + DIR_NAME + i < block.len() {
+            block[at + DIR_NAME + i] = name[i]
+        }
+    }
+}
+
+pub fn dir_record_len(buf: [u8], at: u64) -> u64 {
+    let rec_len = read_u16_le(buf, at + DIR_REC_LEN)
+    if rec_len == 0u64 { return buf.len() - at }
+    rec_len
+}
+
+pub fn inode_type(mode: u64) -> u64 { mode & INODE_S_IFMT }
+pub fn is_directory_mode(mode: u64) -> bool { inode_type(mode) == INODE_S_IFDIR }
+pub fn is_regular_mode(mode: u64) -> bool { inode_type(mode) == INODE_S_IFREG }
+pub fn is_symlink_mode(mode: u64) -> bool { inode_type(mode) == INODE_S_IFLNK }
+
+pub fn names_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+

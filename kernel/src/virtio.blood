@@ -1,0 +1,130 @@
+namespace kernel;
+
+/// Low-level MMIO and memory access used by the virtio transport.
+extern service Io {
+    fn mmio_read32(addr: u64) -> u64 = "k_mmio_read32"
+    fn mmio_write32(addr: u64, value: u64) = "k_mmio_write32"
+    fn state() -> u64 = "k_kernel_state"
+    fn ring() -> u64 = "k_virtio_ring"
+    fn data() -> u64 = "k_virtio_data"
+}
+
+pub const VIRTIO_MMIO_BASE: u64 = 0xfeb00000
+pub const VIRTIO_MMIO_STRIDE: u64 = 0x200
+pub const VIRTIO_MMIO_SLOTS: u64 = 24
+pub const VIRTIO_MMIO_MAGIC: u64 = 0x74726976
+pub const VIRTIO_DEVICE_BLK: u64 = 2
+pub const VIRTIO_QUEUE_NUM: u64 = 8
+pub const VIRTIO_MAX_SECTOR_BYTES: u64 = 4096
+pub const VIRTIO_STATUS_OFFSET: u64 = 4112
+pub const SECTOR_SIZE: u64 = 512
+
+priv const STATE_SLOT: u64 = 0
+priv const STATE_READY: u64 = 4
+priv const STATE_CAPACITY: u64 = 8
+priv const STATE_AVAIL_INDEX: u64 = 32
+priv const STATE_LAST_USED: u64 = 40
+
+pub fn virtio_state_addr() -> u64 needs { Io } { Io.state() }
+pub fn virtio_slot() -> u64 needs { Io, Mem } { Mem.read32(Io.state() + STATE_SLOT) }
+pub fn virtio_initialized() -> bool needs { Io, Mem } { Mem.read32(Io.state() + STATE_READY) != 0u64 }
+pub fn virtio_capacity() -> u64 needs { Io, Mem } { Mem.read64(Io.state() + STATE_CAPACITY) }
+priv fn virtio_mmio_base() -> u64 needs { Io, Mem } {
+    VIRTIO_MMIO_BASE + virtio_slot() * VIRTIO_MMIO_STRIDE
+}
+
+/// Scan the microvm virtio-mmio slots for a block device, returning the 1-based slot number.
+pub fn virtio_probe() -> u64 needs { Io, Mem } {
+    for i in 0..VIRTIO_MMIO_SLOTS {
+        let base = VIRTIO_MMIO_BASE + i * VIRTIO_MMIO_STRIDE
+        if Io.mmio_read32(base) == VIRTIO_MMIO_MAGIC && Io.mmio_read32(base + 4u64) == 1u64 {
+            if Io.mmio_read32(base + 8u64) == VIRTIO_DEVICE_BLK {
+                Mem.write32(Io.state() + STATE_SLOT, i)
+                return i + 1u64
+            }
+        }
+    }
+    0u64
+}
+
+/// Initialize the legacy virtio-mmio block device and one descriptor queue.
+/// The ring occupies three 4 KiB pages (descriptor, available, used).
+pub fn virtio_init() -> bool needs { Io, Mem } {
+    if virtio_probe() == 0u64 { return false }
+    let base = virtio_mmio_base()
+    let ring = Io.ring()
+    let data = Io.data()
+    Io.mmio_write32(base + 0x70u64, 0u64) // reset
+    Io.mmio_write32(base + 0x70u64, 1u64) // ACKNOWLEDGE
+    Io.mmio_write32(base + 0x70u64, 3u64) // DRIVER
+    Io.mmio_write32(base + 0x28u64, 4096u64) // GuestPageSize
+    Io.mmio_write32(base + 0x38u64, VIRTIO_QUEUE_NUM) // QueueNum
+    Io.mmio_write32(base + 0x3cu64, 4096u64) // QueueAlign
+    Io.mmio_write32(base + 0x40u64, ring >> 12u64) // QueuePFN
+    Io.mmio_write32(base + 0x70u64, 7u64) // DRIVER_OK
+    let capacity = Io.mmio_read32(base + 0x100u64)
+    Mem.zero(ring, 3u64 * 4096u64)
+    Mem.zero(data, 8192u64)
+    Mem.write64(Io.state() + STATE_CAPACITY, capacity)
+    Mem.write64(Io.state() + STATE_AVAIL_INDEX, 0u64)
+    Mem.write64(Io.state() + STATE_LAST_USED, 0u64)
+    Mem.write32(Io.state() + STATE_READY, 1u64)
+    true
+}
+
+/// Read `sectors` 512-byte sectors from `first_sector` into the kernel data page.
+/// The caller must keep the returned buffer alive and must not issue concurrent requests.
+pub fn virtio_read_sectors(first_sector: u64, sectors: u64) -> u64 needs { Io, Mem } {
+    if !virtio_initialized() { return 0u64 }
+    if sectors == 0u64 || sectors * SECTOR_SIZE > VIRTIO_MAX_SECTOR_BYTES { return 0u64 }
+    let ring = Io.ring()
+    let data = Io.data()
+    let base = virtio_mmio_base()
+    let avail_index = Mem.read64(Io.state() + STATE_AVAIL_INDEX)
+    let last_used = Mem.read64(Io.state() + STATE_LAST_USED)
+    // Legacy split virtqueue: desc 0 is device-readable (request header + data for writes),
+    // desc 1 is device-writable status. For reads the data buffer belongs in desc 0 as well
+    // when using a plain block read request in this minimal driver.
+    Mem.write32(data, 0u64) // type VIRTIO_BLK_T_IN
+    Mem.write32(data + 4u64, 0u64) // reserved
+    Mem.write64(data + 8u64, first_sector)
+    // Legacy descriptor fields: addr u64, len u64, flags u16, next u16.
+    // Descriptor 0: 16-byte request header, device-readable.
+    Mem.write64(ring + 0u64, data)
+    Mem.write64(ring + 8u64, 16u64)
+    Mem.write16(ring + 12u64, 1u64) // NEXT
+    Mem.write16(ring + 14u64, 1u64)
+    // Descriptor 1: payload, device-writable for reads.
+    Mem.write64(ring + 16u64, data + 16u64)
+    Mem.write64(ring + 24u64, sectors * SECTOR_SIZE)
+    Mem.write16(ring + 28u64, 3u64) // WRITE | NEXT
+    Mem.write16(ring + 30u64, 2u64)
+    // Descriptor 2: one-byte status, device-writable, outside the header and 4 KiB payload.
+    Mem.write64(ring + 32u64, data + VIRTIO_STATUS_OFFSET)
+    Mem.write64(ring + 40u64, 1u64)
+    Mem.write16(ring + 44u64, 2u64) // WRITE
+    Mem.write16(ring + 46u64, 0u64)
+    Mem.write8(data + VIRTIO_STATUS_OFFSET, 0xffu64)
+    let avail_off = 16u64 * VIRTIO_QUEUE_NUM
+    let used_off = 4096u64
+    let slot = avail_index & 7u64
+    Mem.write16(ring + avail_off + 4u64 + slot * 2u64, 0u64)
+    Mem.write16(ring + avail_off + 2u64, avail_index + 1u64)
+    Io.mmio_write32(base + 0x50u64, 0u64) // QueueNotify 0
+    let spins = 0u64
+    while spins < 10000000u64 {
+        let used = Mem.read16(ring + used_off + 2u64)
+        if used != last_used {
+            Mem.write64(Io.state() + STATE_AVAIL_INDEX, avail_index + 1u64)
+            Mem.write64(Io.state() + STATE_LAST_USED, used)
+            let written = Mem.read32(ring + used_off + 8u64)
+            if written < sectors * SECTOR_SIZE || Mem.read8(data + VIRTIO_STATUS_OFFSET) != 0u64 { return 0u64 }
+            return sectors * SECTOR_SIZE
+        }
+        spins += 1u64
+    }
+    0u64
+}
+
+pub fn virtio_data_addr() -> u64 needs { Io } { Io.data() }
+pub fn virtio_ring_addr() -> u64 needs { Io } { Io.ring() }
