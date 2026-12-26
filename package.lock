@@ -5,18 +5,9 @@ Lock {
       url: "https://github.com/theoparis/blood.git"
       version: "0.1.0"
       ref: "refs/heads/staging"
-      commit: "88f1169fc6b0a1a7ca1412f71c555b9d03b4a512"
+      commit: "20d5bd7363df67515d793ff008d9e61cb5e49fc6"
       hash: "blake3:0793dff2a856bc2dfbad3e01cb8819d193375964300d2e648b3b76d31800b588"
       path: "pkg/tar"
-    }
-    LockedDep {
-      name: "xz"
-      url: "https://github.com/theoparis/blood.git"
-      version: "0.1.0"
-      ref: "refs/heads/staging"
-      commit: "88f1169fc6b0a1a7ca1412f71c555b9d03b4a512"
-      hash: "blake3:d1047b417a9261f054b125a47143a9d01372b79e7d0824f69cfcd04659f62a3c"
-      path: "pkg/xz"
     }
   ]
 }

@@ -150,12 +150,12 @@ cp "$MUSL_SYSROOT/lib/libc.so" "$SYSROOT/lib/libc.so"
 ln -s usr/bin/bash "$SYSROOT/bin/bash"
 printf 'root=/root\n' > "$SYSROOT/etc/passwd"
 printf 'PATH=/usr/bin:/bin\n' > "$SYSROOT/etc/profile"
-tar -C "$SYSROOT" -cJf "$OUT/sysroot.tar.xz" .
+tar -C "$SYSROOT" --zstd -cf "$OUT/sysroot.tar.zst" .
 
 # Use the repository's Blood tool to turn the sysroot archive into the ext2 virtio-blk image.
 (cd "$ROOT" && env -u BLOOD_STD_STORE "$BLOOD" build mkrootfs.main -o "$OUT/mkrootfs")
 rm -f "$OUT/rootfs.ext2" "$OUT/rootfs.tar"
-"$OUT/mkrootfs" "$OUT/sysroot.tar.xz" "$OUT/rootfs.ext2" "$OUT/rootfs.tar"
+"$OUT/mkrootfs" "$OUT/sysroot.tar.zst" "$OUT/rootfs.ext2" "$OUT/rootfs.tar"
 
 # The kernel uses the compiler's bare executable link path and its Ffi.none inputs.
 (cd "$ROOT" && env -u BLOOD_STD_STORE "$BLOOD" build kernel.main --target none-x64 -o "$OUT/kernel.elf")

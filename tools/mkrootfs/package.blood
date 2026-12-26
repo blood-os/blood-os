@@ -1,4 +1,4 @@
-/// Host tool: builds an ext2 root filesystem image from a stage3 tar.xz using the same
+/// Host tool: builds an ext2 root filesystem image from a stage3 tar.zst using the same
 /// `ext2` package linked into the kernel.
 Package {
     name: "mkrootfs"
@@ -7,6 +7,5 @@ Package {
     deps: [
         Dep { name: "ext2", source: .Path { path: "../../pkg/ext2" } },
         Dep { name: "tar", source: .Git { url: "https://github.com/theoparis/blood.git", branch: "staging", path: "pkg/tar" } },
-        Dep { name: "xz", source: .Git { url: "https://github.com/theoparis/blood.git", branch: "staging", path: "pkg/xz" } },
     ]
 }
