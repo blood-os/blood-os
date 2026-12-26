@@ -122,6 +122,11 @@ priv fn dispatch(number: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: 
         }
         return total
     }
+    if number == 131u64 {
+        // osh/musl probes sigaltstack during startup. This single-threaded bring-up has no
+        // alternate signal stack, so accept the probe without installing one.
+        return 0u64
+    }
     if number == 202u64 {
         // Single-threaded futex fast path: no waiter can exist yet.
         return 0u64

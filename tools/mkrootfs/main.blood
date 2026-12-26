@@ -188,7 +188,7 @@ priv fn accept_entry(mut tree: Tree, header: tar.Header) {
         .Directory => 1u8,
         .Symlink => 2u8,
         .Hardlink => 3u8,
-        .Regular | .CharDevice | .BlockDevice | .Fifo => 0u8,
+        .Regular => 0u8,
     }
     let idx = tree.entries.len()
     tree.entries.push(Entry {

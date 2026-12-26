@@ -171,7 +171,7 @@ priv fn put_user_string(top: u64, bytes: [u8]) -> u64 needs { Mem } {
 /// Build the Linux initial stack for bash and its musl interpreter. The caller has switched to
 /// the bash CR3, so these are ordinary user virtual writes.
 priv fn init_bash_stack(main: ElfInfo, interpreter_base: u64) -> u64 needs { Mem } {
-    let top0 = BASH_STACK_BASE + 4u64 * 4096u64
+    let top0 = BASH_STACK_BASE + 256u64 * 4096u64
     let arg0 = put_user_string(top0, b"bash")
     let top1 = arg0
     let arg1 = put_user_string(top1, b"-c")
@@ -378,7 +378,7 @@ priv fn load_image(mut pmm: Pmm, mut vmm: Vmm, image: u64, image_end: u64) -> El
 }
 
 priv fn map_stack(mut pmm: Pmm, mut vmm: Vmm, stack_base: u64) -> bool needs { Mem } {
-    map_anonymous(mut pmm, mut vmm, stack_base, 4u64 * 4096u64)
+    map_anonymous(mut pmm, mut vmm, stack_base, 256u64 * 4096u64)
 }
 
 /// Construct the Linux initial stack expected by the static musl scheduler witness.
