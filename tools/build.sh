@@ -83,5 +83,6 @@ clang -target x86_64-linux-musl \
 
 # The kernel uses the compiler's bare executable link path and its Ffi.none inputs.
 (cd "$ROOT" && "$BLOOD" build kernel.main --target none-x64 -o "$OUT/kernel.elf")
+llvm-objcopy -O elf32-i386 build/kernel.elf build/kernel.elf
 
 printf 'built %s and %s\n' "$OUT/kernel.elf" "$OUT/init.elf"
