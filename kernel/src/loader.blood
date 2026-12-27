@@ -174,37 +174,34 @@ priv fn init_bash_stack(main: ElfInfo, interpreter_base: u64) -> u64 needs { Mem
     let top0 = BASH_STACK_BASE + 256u64 * 4096u64
     let arg0 = put_user_string(top0, b"bash")
     let top1 = arg0
-    let arg1 = put_user_string(top1, b"-c")
-    let top2 = arg1
-    let arg2 = put_user_string(top2, b"echo bash-ok")
-    let top3 = arg2
-    let env0 = put_user_string(top3, b"PATH=/usr/bin:/bin")
-    let top4 = env0
-    let env1 = put_user_string(top4, b"HOME=/root")
-    let top5 = env1
-    let env2 = put_user_string(top5, b"TERM=dumb")
-    let top6 = env2
-    let random = top6 - 16u64
+    let env0 = put_user_string(top1, b"PATH=/usr/bin:/bin")
+    let top2 = env0
+    let env1 = put_user_string(top2, b"HOME=/root")
+    let top3 = env1
+    let env2 = put_user_string(top3, b"TERM=dumb")
+    let top4 = env2
+    let env3 = put_user_string(top4, b"PS1=blood-os> ")
+    let top5 = env3
+    let random = top5 - 16u64
     for i in 0..16u64 { Mem.write8(random + i, (i * 17u64 + 3u64) & 0xffu64) }
-    let rsp = (top6 - 16u64 - 0x800u64) & 0xfffffffffffffff0u64
+    let rsp = (top5 - 16u64 - 0x800u64) & 0xfffffffffffffff0u64
 
-    Mem.write64(rsp, 3u64) // argc
+    Mem.write64(rsp, 1u64) // argc: start an interactive shell, not `bash -c`.
     Mem.write64(rsp + 8u64, arg0)
-    Mem.write64(rsp + 16u64, arg1)
-    Mem.write64(rsp + 24u64, arg2)
-    Mem.write64(rsp + 32u64, 0u64)
-    Mem.write64(rsp + 40u64, env0)
-    Mem.write64(rsp + 48u64, env1)
-    Mem.write64(rsp + 56u64, env2)
-    Mem.write64(rsp + 64u64, 0u64)
+    Mem.write64(rsp + 16u64, 0u64)
+    Mem.write64(rsp + 24u64, env0)
+    Mem.write64(rsp + 32u64, env1)
+    Mem.write64(rsp + 40u64, env2)
+    Mem.write64(rsp + 48u64, env3)
+    Mem.write64(rsp + 56u64, 0u64)
 
     let kinds: [u64; 15] = [3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 11u64, 12u64,
         13u64, 14u64, 23u64, 25u64, 31u64, 0u64]
     let values: [u64; 15] = [main.phdr, 56u64, main.phnum, 4096u64, interpreter_base, 0u64,
         main.entry, 0u64, 0u64, 0u64, 0u64, 0u64, random, arg0, 0u64]
     for i in 0..15u64 {
-        Mem.write64(rsp + 72u64 + i * 16u64, kinds[i])
-        Mem.write64(rsp + 80u64 + i * 16u64, values[i])
+        Mem.write64(rsp + 64u64 + i * 16u64, kinds[i])
+        Mem.write64(rsp + 72u64 + i * 16u64, values[i])
     }
     rsp
 }

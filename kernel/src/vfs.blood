@@ -11,7 +11,10 @@ pub const VFS_PATH_BYTES: u64 = 4096
 pub const VFS_FD_COUNT: u64 = 64
 pub const VFS_FD_ENTRY_BYTES: u64 = 32
 pub const VFS_MAX_SYMLINKS: u64 = 16
-pub const VFS_STAT_BYTES: u64 = 128
+pub const VFS_STAT_BYTES: u64 = 144
+pub const VFS_CWD: u64 = 57344
+pub const VFS_CWD_NEXT: u64 = 61440
+pub const VFS_CWD_BYTES: u64 = 4096
 
 pub const VFS_FD_RESERVED: u64 = 1
 pub const VFS_EPERM: u64 = 1
@@ -25,6 +28,8 @@ pub const VFS_EINVAL: u64 = 22
 pub const VFS_EMFILE: u64 = 24
 pub const VFS_ENAMETOOLONG: u64 = 36
 pub const VFS_ELOOP: u64 = 40
+pub const VFS_ERANGE: u64 = 34
+pub const VFS_ESPIPE: u64 = 29
 
 priv const VFS_ERROR_SIGN: u64 = 0x8000000000000000u64
 
@@ -64,6 +69,8 @@ pub fn vfs_init() needs { Io, Mem } {
         Mem.write64(entry, VFS_FD_RESERVED)
         Mem.write64(entry + 24u64, VFS_FD_RESERVED)
     }
+    Mem.write8(Io.state() + VFS_CWD, 47u64)
+    Mem.write8(Io.state() + VFS_CWD + 1u64, 0u64)
 }
 
 priv fn vfs_fd_entry(fd: u64) -> u64 needs { Io } {
@@ -235,9 +242,8 @@ pub fn vfs_open_slice(path: [u8]) -> u64 needs { Hal, Io, Mem } {
     vfs_open_resolved(path.len())
 }
 
-/// Open a NUL-terminated path in either user or kernel address space. At most 4095 path bytes
-/// are accepted; a missing terminator in the first 4096 bytes is ENAMETOOLONG.
-pub fn vfs_open_addr(addr: u64) -> u64 needs { Hal, Io, Mem } {
+/// Copy a user/kernel path to `dst`, prepending the current directory for relative paths.
+priv fn vfs_absolute_addr(addr: u64, dst: u64) -> u64 needs { Io, Mem } {
     if addr == 0u64 { return vfs_error(VFS_EFAULT) }
     let len = 0u64
     while len < VFS_PATH_BYTES {
@@ -245,12 +251,93 @@ pub fn vfs_open_addr(addr: u64) -> u64 needs { Hal, Io, Mem } {
         len += 1u64
     }
     if len >= VFS_PATH_BYTES { return vfs_error(VFS_ENAMETOOLONG) }
-    let dst = vfs_work_addr()
-    for i in 0..len {
-        Mem.write8(dst + i, Mem.read8(addr + i))
+    if Mem.read8(addr) == 47u64 {
+        for i in 0..len { Mem.write8(dst + i, Mem.read8(addr + i)) }
+        Mem.write8(dst + len, 0u64)
+        return len
     }
-    Mem.write8(dst + len, 0u64)
+
+    let cwd = Io.state() + VFS_CWD
+    let cwd_len = 0u64
+    while cwd_len < VFS_PATH_BYTES && Mem.read8(cwd + cwd_len) != 0u64 { cwd_len += 1u64 }
+    if cwd_len + len + 2u64 > VFS_PATH_BYTES { return vfs_error(VFS_ENAMETOOLONG) }
+    for i in 0..cwd_len { Mem.write8(dst + i, Mem.read8(cwd + i)) }
+    let out = cwd_len
+    let out = if out > 0u64 && Mem.read8(dst + out - 1u64) != 47u64 {
+        Mem.write8(dst + out, 47u64)
+        out + 1u64
+    } else { out }
+    for i in 0..len { Mem.write8(dst + out + i, Mem.read8(addr + i)) }
+    let out = out + len
+    Mem.write8(dst + out, 0u64)
+    out
+}
+
+/// Open a NUL-terminated path in either user or kernel address space. Relative paths are
+/// resolved from the process cwd; absolute paths retain the original loader behavior.
+pub fn vfs_open_addr(addr: u64) -> u64 needs { Hal, Io, Mem } {
+    let dst = vfs_work_addr()
+    let len = vfs_absolute_addr(addr, dst)
+    if vfs_is_error(len) { return len }
     vfs_open_resolved(len)
+}
+
+/// Return the current working directory, including its terminating NUL.
+pub fn vfs_getcwd(out: u64, size: u64) -> u64 needs { Io, Mem } {
+    let cwd = Io.state() + VFS_CWD
+    let len = 0u64
+    while len < VFS_PATH_BYTES && Mem.read8(cwd + len) != 0u64 { len += 1u64 }
+    if size < len + 1u64 { return vfs_error(VFS_ERANGE) }
+    for i in 0..(len + 1u64) { Mem.write8(out + i, Mem.read8(cwd + i)) }
+    len + 1u64
+}
+
+/// Store an absolute candidate after lexically removing `.` and `..` components.
+priv fn vfs_store_cwd_normalized(next: u64, len: u64) -> u64 needs { Io, Mem } {
+    let dst = Io.state() + VFS_CWD
+    let src_at = 0u64
+    let dst_len = 1u64
+    Mem.write8(dst, 47u64)
+    while src_at < len {
+        while src_at < len && Mem.read8(next + src_at) == 47u64 { src_at += 1u64 }
+        let start = src_at
+        while src_at < len && Mem.read8(next + src_at) != 47u64 { src_at += 1u64 }
+        let component_len = src_at - start
+        if component_len == 0u64 { continue }
+        if component_len == 1u64 && Mem.read8(next + start) == 46u64 { continue }
+        if component_len == 2u64 && Mem.read8(next + start) == 46u64 && Mem.read8(next + start + 1u64) == 46u64 {
+            while dst_len > 1u64 && Mem.read8(dst + dst_len - 1u64) != 47u64 { dst_len -= 1u64 }
+            if dst_len > 1u64 { dst_len -= 1u64 }
+            continue
+        }
+        if dst_len > 1u64 {
+            Mem.write8(dst + dst_len, 47u64)
+            dst_len += 1u64
+        }
+        for i in 0..component_len {
+            Mem.write8(dst + dst_len + i, Mem.read8(next + start + i))
+        }
+        dst_len += component_len
+    }
+    Mem.write8(dst + dst_len, 0u64)
+    dst_len
+}
+
+/// Change cwd after resolving the candidate and verifying that it is a directory.
+pub fn vfs_chdir_addr(path: u64) -> u64 needs { Hal, Io, Mem } {
+    let next = Io.state() + VFS_CWD_NEXT
+    let len = vfs_absolute_addr(path, next)
+    if vfs_is_error(len) { return len }
+    let fd = vfs_open_addr(next)
+    if vfs_is_error(fd) { return fd }
+    let inode = rootfs_inode(vfs_fd_inode(fd))
+    if inode.ino == 0u64 || !ext2.is_directory_mode(inode.mode) {
+        let _ = vfs_fd_close(fd)
+        return vfs_error(VFS_ENOTDIR)
+    }
+    let _ = vfs_fd_close(fd)
+    let _ = vfs_store_cwd_normalized(next, len)
+    0u64
 }
 
 priv fn vfs_fd_read_at(fd: u64, offset: u64, dst: u64, len: u64, update: bool) -> u64 needs { Io, Mem } {
@@ -324,4 +411,82 @@ pub fn vfs_fd_stat(fd: u64, out: u64) -> u64 needs { Io, Mem } {
 pub fn vfs_fd_inode(fd: u64) -> u64 needs { Io, Mem } {
     if !vfs_fd_usable(fd) { return 0u64 }
     Mem.read64(vfs_fd_entry(fd) + 8u64)
+}
+
+/// Stat a path by briefly opening it. This also works for directories, which cannot be read as
+/// regular files but still have a valid inode and descriptor.
+pub fn vfs_stat_addr(path: u64, out: u64) -> u64 needs { Hal, Io, Mem } {
+    let fd = vfs_open_addr(path)
+    if vfs_is_error(fd) { return fd }
+    let result = vfs_fd_stat(fd, out)
+    let _ = vfs_fd_close(fd)
+    result
+}
+
+/// Check path existence without changing the persistent descriptor table.
+pub fn vfs_access_addr(path: u64) -> u64 needs { Hal, Io, Mem } {
+    let fd = vfs_open_addr(path)
+    if vfs_is_error(fd) { return fd }
+    vfs_fd_close(fd)
+}
+
+/// Set a descriptor's byte offset for SEEK_SET, SEEK_CUR, or SEEK_END.
+pub fn vfs_fd_seek(fd: u64, offset: u64, whence: u64) -> u64 needs { Io, Mem } {
+    if fd < 3u64 { return vfs_error(VFS_ESPIPE) }
+    if !vfs_fd_usable(fd) { return vfs_error(VFS_EBADF) }
+    if offset & 0x8000000000000000u64 != 0u64 { return vfs_error(VFS_EINVAL) }
+    let entry = vfs_fd_entry(fd)
+    let current = Mem.read64(entry + 16u64)
+    let base = if whence == 0u64 { 0u64 } else if whence == 1u64 { current } else if whence == 2u64 {
+        rootfs_inode(Mem.read64(entry + 8u64)).size
+    } else { return vfs_error(VFS_EINVAL) }
+    let next = base + offset
+    if next < base { return vfs_error(VFS_EINVAL) }
+    Mem.write64(entry + 16u64, next)
+    next
+}
+
+/// Read Linux getdents64 records from an ext2 directory. The descriptor offset is the byte
+/// position in the directory file, so repeated calls resume at the following record.
+pub fn vfs_fd_getdents(fd: u64, dst: u64, len: u64) -> u64 needs { Io, Mem } {
+    if !vfs_fd_usable(fd) { return vfs_error(VFS_EBADF) }
+    let entry = vfs_fd_entry(fd)
+    let ino = Mem.read64(entry + 8u64)
+    let dir = rootfs_inode(ino)
+    if dir.ino == 0u64 { return vfs_error(VFS_EIO) }
+    if !ext2.is_directory_mode(dir.mode) { return vfs_error(VFS_ENOTDIR) }
+    let dir_size = dir.size
+    let offset = Mem.read64(entry + 16u64)
+    let done = 0u64
+    while offset < dir_size && done < len {
+        let block_index = offset / 4096u64
+        let within = offset % 4096u64
+        let block = rootfs_inode_block(ino, block_index)
+        if block == 0u64 { return vfs_error(VFS_EIO) }
+        let scratch = Io.state() + STATE_SCRATCH
+        if !rootfs_io_block(block, scratch) { return vfs_error(VFS_EIO) }
+        let rec_len = Mem.read16(scratch + within + ext2.DIR_REC_LEN)
+        if rec_len < 8u64 || within + rec_len > 4096u64 { return vfs_error(VFS_EIO) }
+        let next = offset + rec_len
+        let child = Mem.read32(scratch + within + ext2.DIR_INODE)
+        if child != 0u64 {
+            let name_len = Mem.read8(scratch + within + ext2.DIR_NAME_LEN)
+            let need = (19u64 + name_len + 7u64) & 0xfffffffffffffff8u64
+            if done + need > len { break }
+            Mem.zero(dst + done, need)
+            Mem.write64(dst + done, child)
+            Mem.write64(dst + done + 8u64, next)
+            Mem.write16(dst + done + 16u64, need)
+            let ext_type = Mem.read8(scratch + within + ext2.DIR_FILE_TYPE)
+            let linux_type = if ext_type == ext2.EXT2_FT_REG_FILE { 8u64 } else if ext_type == ext2.EXT2_FT_DIR { 4u64 } else if ext_type == ext2.EXT2_FT_SYMLINK { 10u64 } else { 0u64 }
+            Mem.write8(dst + done + 18u64, linux_type)
+            for i in 0..name_len {
+                Mem.write8(dst + done + 19u64 + i, Mem.read8(scratch + within + ext2.DIR_NAME + i))
+            }
+            done += need
+        }
+        offset = next
+    }
+    Mem.write64(entry + 16u64, offset)
+    done
 }

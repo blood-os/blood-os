@@ -20,7 +20,8 @@ k_scheduler_start:
     mov %r8, task1_context+144(%rip)
     movq $0x23, task1_context+152(%rip)
     movq $0, task1_context+160(%rip)
-    movq $0, task1_context+168(%rip)
+    /* The witness is for non-interactive scheduler tests; keep the REPL console single-task. */
+    movq $2, task1_context+168(%rip)
     mov %r9, task1_context+176(%rip)
     movq $0, current_task(%rip)
 

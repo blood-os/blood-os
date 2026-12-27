@@ -3,6 +3,7 @@ namespace kernel;
 priv const ERR_NOSYS: u64 = 0xffffffffffffffd8
 priv const ERR_BADF: u64 = 0xfffffffffffffff7
 priv const ERR_INVAL: u64 = 0xffffffffffffffea
+priv const ERR_NOTTY: u64 = 0xffffffffffffffe7
 
 /// The assembly entry passes its saved-register frame. Offsets are the pushes in boot.S:
 /// rax=112, rdi=72, rsi=80, rdx=88, r10=40, r8=56, r9=48.
@@ -36,14 +37,93 @@ priv fn trace_syscall(number: u64, arg0: u64, arg1: u64, arg2: u64) needs { Hal 
     let _ = Hal.serial_write(2u64, b"\n", 1u64)
 }
 
-priv fn dispatch(number: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> u64 needs { Hal, Mem, Io } {
-    trace_syscall(number, arg0, arg1, arg2)
-    if number == 0u64 {
-        // read(fd, buf, count). fd 0 is EOF until serial input lands.
-        if arg0 == 0u64 { return 0u64 }
-        if arg0 < 3u64 { return ERR_BADF }
-        return vfs_fd_read(arg0, arg1, arg2)
+priv fn stat_fd(fd: u64, out: u64) -> u64 needs { Mem, Io } {
+    if fd < 3u64 {
+        Mem.zero(out, 144u64)
+        Mem.write32(out + 24u64, 0x21b6u64) // S_IFCHR | 0666
+        Mem.write64(out + 56u64, 4096u64)
+        return 0u64
     }
+    vfs_fd_stat(fd, out)
+}
+
+priv fn write_time(out: u64) -> u64 needs { Hal, Mem } {
+    let ticks = Hal.timer_ticks()
+    Mem.write64(out, ticks / 100u64)
+    Mem.write64(out + 8u64, (ticks % 100u64) * 10000000u64)
+    0u64
+}
+
+priv fn read_fd(fd: u64, buf: u64, count: u64) -> u64 needs { Hal, Mem, Io } {
+    if fd == 0u64 {
+        if count == 0u64 { return 0u64 }
+        let done = 0u64
+        while done < count {
+            let wait = if done == 0u64 { 1u64 } else { 0u64 }
+            let byte = Hal.serial_read_byte(wait)
+            if byte == 0xffffffffffffffffu64 { break }
+            if byte == 13u64 { byte = 10u64 }
+            Mem.write8(buf + done, byte)
+            // This bring-up has no tty driver, so provide the terminal's input echo here.
+            let _ = Hal.serial_write_addr(1u64, buf + done, 1u64)
+            done += 1u64
+            if byte == 10u64 { break }
+        }
+        return done
+    }
+    if fd < 3u64 { return ERR_BADF }
+    vfs_fd_read(fd, buf, count)
+}
+
+priv fn poll_fds(fds: u64, count: u64, wait: bool) -> u64 needs { Hal, Mem, Io } {
+    let ready = 0u64
+    let i = 0u64
+    while i < count {
+        let entry = fds + i * 8u64
+        let fd = Mem.read32(entry)
+        let revents = 0u64
+        if fd == 0u64 {
+            if wait && Hal.serial_input_pending() == 0u64 {
+                while Hal.serial_input_pending() == 0u64 {}
+            }
+            if Hal.serial_input_pending() != 0u64 { revents = 1u64 }
+        } else if fd == 1u64 || fd == 2u64 {
+            revents = 4u64
+        } else if vfs_fd_inode(fd) != 0u64 {
+            revents = 1u64
+        }
+        Mem.write16(entry + 6u64, revents)
+        if revents != 0u64 { ready += 1u64 }
+        i += 1u64
+    }
+    ready
+}
+
+priv fn put_string(addr: u64, bytes: [u8]) -> u64 needs { Mem } {
+    for i in 0..bytes.len() { Mem.write8(addr + i, bytes[i].to_u64()) }
+    Mem.write8(addr + bytes.len(), 0u64)
+    bytes.len() + 1u64
+}
+
+priv fn dispatch(number: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> u64 needs { Hal, Mem, Io } {
+    if number == 0u64 { return read_fd(arg0, arg1, arg2) }
+    if number == 19u64 {
+        // readv(fd, iov, iovcnt)
+        let total = 0u64
+        let i = 0u64
+        while i < arg2 {
+            let base = Mem.read64(arg1 + i * 16u64)
+            let len = Mem.read64(arg1 + i * 16u64 + 8u64)
+            let got = read_fd(arg0, base, len)
+            if got >= 0xfffffffffffff000u64 { return got }
+            total += got
+            if got < len || (arg0 == 0u64 && total > 0u64) { break }
+            i += 1u64
+        }
+        return total
+    }
+    if number == 7u64 { return poll_fds(arg0, arg1, arg2 == 0xffffffffffffffffu64) }
+    if number == 271u64 { return poll_fds(arg0, arg1, arg2 == 0u64) }
     if number == 1u64 {
         // write(fd, buf, count), initially the serial console for stdout/stderr.
         if arg0 != 1u64 && arg0 != 2u64 { return ERR_BADF }
@@ -56,10 +136,90 @@ priv fn dispatch(number: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: 
     if number == 3u64 {
         return vfs_fd_close(arg0)
     }
-    if number == 5u64 {
-        // fstat(fd, statbuf)
-        return vfs_fd_stat(arg0, arg1)
+    if number == 4u64 || number == 6u64 {
+        return vfs_stat_addr(arg0, arg1)
     }
+    if number == 21u64 {
+        return vfs_access_addr(arg0)
+    }
+    if number == 5u64 { return stat_fd(arg0, arg1) }
+    if number == 16u64 {
+        // A small serial terminal: enough termios/winsize behavior for isatty and osh's line
+        // editor. There is no hardware terminal state to change in this bring-up.
+        if arg0 > 2u64 { return ERR_NOTTY }
+        if arg1 == 0x5401u64 {
+            Mem.zero(arg2, 60u64) // TCGETS
+            return 0u64
+        }
+        if arg1 == 0x5402u64 || arg1 == 0x5403u64 || arg1 == 0x5404u64 { return 0u64 }
+        if arg1 == 0x5413u64 {
+            Mem.write16(arg2, 24u64)
+            Mem.write16(arg2 + 2u64, 80u64)
+            Mem.write16(arg2 + 4u64, 0u64)
+            Mem.write16(arg2 + 6u64, 0u64)
+            return 0u64
+        }
+        if arg1 == 0x540fu64 {
+            Mem.write32(arg2, 1u64) // TIOCGPGRP
+            return 0u64
+        }
+        if arg1 == 0x5410u64 { return 0u64 } // TIOCSPGRP
+        if arg1 == 0x541bu64 {
+            Mem.write32(arg2, 0u64) // FIONREAD
+            return 0u64
+        }
+        return ERR_NOTTY
+    }
+    if number == 63u64 {
+        // uname: six fixed-width, NUL-padded fields in the x86-64 utsname layout.
+        Mem.zero(arg0, 390u64)
+        let _ = put_string(arg0, b"blood-os")
+        let _ = put_string(arg0 + 65u64, b"blood-os")
+        let _ = put_string(arg0 + 130u64, b"0.1")
+        let _ = put_string(arg0 + 195u64, b"bringup")
+        let _ = put_string(arg0 + 260u64, b"x86_64")
+        return 0u64
+    }
+    if number == 39u64 || number == 111u64 || number == 121u64 || number == 124u64 { return 1u64 }
+    if number == 110u64 { return 0u64 }
+    if number == 102u64 || number == 104u64 || number == 107u64 || number == 108u64 { return 0u64 }
+    if number == 112u64 { return 1u64 }
+    if number == 109u64 || number == 113u64 || number == 114u64 { return 0u64 }
+    if number == 79u64 { return vfs_getcwd(arg0, arg1) }
+    if number == 80u64 { return vfs_chdir_addr(arg0) }
+    if number == 96u64 {
+        if arg0 != 0u64 { let _ = write_time(arg0) }
+        return 0u64
+    }
+    if number == 228u64 {
+        if arg0 > 1u64 { return ERR_INVAL }
+        return write_time(arg1)
+    }
+    if number == 201u64 {
+        let seconds = Hal.timer_ticks() / 100u64
+        if arg0 != 0u64 { Mem.write64(arg0, seconds) }
+        return seconds
+    }
+    if number == 302u64 {
+        // prlimit64(pid, resource, new, old). Report limits but reject unverified updates.
+        if arg2 != 0u64 { return ERR_INVAL }
+        if arg3 != 0u64 {
+            let limit = if arg1 == 7u64 { 64u64 } else if arg1 == 3u64 { 1048576u64 } else { 0xffffffffffffffffu64 }
+            Mem.write64(arg3, limit)
+            Mem.write64(arg3 + 8u64, limit)
+        }
+        return 0u64
+    }
+    if number == 97u64 {
+        let limit = if arg0 == 7u64 { 64u64 } else if arg0 == 3u64 { 1048576u64 } else { 0xffffffffffffffffu64 }
+        Mem.write64(arg1, limit)
+        Mem.write64(arg1 + 8u64, limit)
+        return 0u64
+    }
+    if number == 160u64 { return ERR_INVAL }
+    if number == 28u64 || number == 73u64 || number == 74u64 || number == 75u64 || number == 95u64 { return 0u64 }
+    if number == 8u64 { return vfs_fd_seek(arg0, arg1, arg2) }
+    if number == 217u64 { return vfs_fd_getdents(arg0, arg1, arg2) }
     if number == 9u64 {
         return mm_mmap(arg0, arg1, arg2, arg3, arg4, arg5)
     }
@@ -79,7 +239,7 @@ priv fn dispatch(number: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: 
     }
     if number == 72u64 {
         // fcntl: musl uses F_SETFD after open(O_CLOEXEC). There are no asynchronous fd actions.
-        if arg1 == 1u64 || arg1 == 2u64 || arg1 == 3u64 { return 0u64 }
+        if arg1 == 1u64 || arg1 == 2u64 || arg1 == 3u64 || arg1 == 4u64 { return 0u64 }
         return ERR_INVAL
     }
     if number == 158u64 {
@@ -104,9 +264,9 @@ priv fn dispatch(number: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: 
         return vfs_open_addr(arg1)
     }
     if number == 262u64 {
-        // newfstatat: the initial loader uses fstat; support AT_EMPTY_PATH as fstat.
-        if arg1 == 0u64 || Mem.read8(arg1) == 0u64 { return vfs_fd_stat(arg0, arg2) }
-        return ERR_INVAL
+        // newfstatat: AT_EMPTY_PATH is fstat; other paths use the same inode decoder.
+        if arg1 == 0u64 || Mem.read8(arg1) == 0u64 { return stat_fd(arg0, arg2) }
+        return vfs_stat_addr(arg1, arg2)
     }
     if number == 20u64 {
         // writev(fd, iovec, count), used by musl stdio for console output.
@@ -122,9 +282,27 @@ priv fn dispatch(number: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: 
         }
         return total
     }
+    if number == 13u64 {
+        // rt_sigaction: the x86-64 kernel compatibility record is 32 bytes. Signal delivery
+        // remains outside this single-task bring-up, but old-action queries are well-formed.
+        if arg3 != 0u64 && arg3 != 8u64 { return ERR_INVAL }
+        if arg2 != 0u64 { Mem.zero(arg2, 32u64) }
+        return 0u64
+    }
+    if number == 14u64 {
+        // rt_sigprocmask: single-threaded processes have no pending signal mask.
+        if arg3 != 0u64 && arg3 != 8u64 { return ERR_INVAL }
+        if arg2 != 0u64 { Mem.zero(arg2, 8u64) }
+        return 0u64
+    }
+    if number == 15u64 || number == 62u64 || number == 127u64 || number == 234u64 { return 0u64 }
     if number == 131u64 {
-        // osh/musl probes sigaltstack during startup. This single-threaded bring-up has no
-        // alternate signal stack, so accept the probe without installing one.
+        // Report SS_DISABLE for old-stack queries. No alternate stack is installed by this
+        // single-task bring-up; accepting the startup probe must not claim otherwise.
+        if arg1 != 0u64 {
+            Mem.zero(arg1, 24u64)
+            Mem.write32(arg1 + 8u64, 2u64)
+        }
         return 0u64
     }
     if number == 202u64 {
@@ -144,10 +322,12 @@ priv fn dispatch(number: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: 
         }
         return arg1
     }
-    let label = b"unhandled syscall: "
-    Hal.serial_write(2u64, label, label.len)
-    let _ = write_decimal(number)
-    let newline = b"\n"
-    Hal.serial_write(2u64, newline, newline.len)
+    if number != 999u64 {
+        let label = b"unhandled syscall: "
+        Hal.serial_write(2u64, label, label.len)
+        let _ = write_decimal(number)
+        let newline = b"\n"
+        Hal.serial_write(2u64, newline, newline.len)
+    }
     ERR_NOSYS
 }

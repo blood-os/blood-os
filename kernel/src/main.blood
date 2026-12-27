@@ -7,10 +7,13 @@ extern service Hal {
     fn serial_write(fd: u64, data: [u8], len: u64) -> u64 = "k_serial_write"
     fn serial_write_ptr(fd: u64, addr: u64, len: u64) -> u64 = "k_serial_write_ptr"
     fn serial_write_addr(fd: u64, addr: u64, len: u64) -> u64 = "k_serial_write_addr"
+    fn serial_read_byte(wait: u64) -> u64 = "k_serial_read_byte"
+    fn serial_input_pending() -> u64 = "k_serial_input_pending"
     fn halt(code: u64) = "k_halt"
     fn trigger_de() = "k_trigger_de"
     fn trigger_pf() = "k_trigger_pf"
     fn pit_init() = "k_pit_init"
+    fn timer_ticks() -> u64 = "k_timer_ticks"
     fn set_fs_base(addr: u64) = "k_set_fs_base"
 }
 

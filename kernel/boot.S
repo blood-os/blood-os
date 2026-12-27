@@ -372,6 +372,7 @@ stack_top:
 user_rsp:
     .quad 0
 .align 8
+.global pit_ticks
 pit_ticks:
     .quad 0
 .align 16

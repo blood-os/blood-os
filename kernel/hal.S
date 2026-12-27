@@ -3,11 +3,66 @@
 .global k_serial_init
 .type k_serial_init, @function
 k_serial_init:
+    /* 16550, 115200 baud, 8N1, FIFO enabled; leave IRQ generation disabled. */
+    mov $0x3f9, %dx
+    xor %al, %al
+    out %al, %dx
+    mov $0x3fb, %dx
+    mov $0x80, %al
+    out %al, %dx
     mov $0x3f8, %dx
-    mov $0x3e, %al
+    mov $1, %al
+    out %al, %dx
+    mov $0x3f9, %dx
+    xor %al, %al
+    out %al, %dx
+    mov $0x3fb, %dx
+    mov $3, %al
+    out %al, %dx
+    mov $0x3fa, %dx
+    mov $0xc7, %al
+    out %al, %dx
+    mov $0x3fc, %dx
+    mov $0x0b, %al
     out %al, %dx
     ret
 .size k_serial_init, .-k_serial_init
+
+/* Read one UART byte. A nonzero argument waits for input; zero polls and returns -1. */
+.global k_serial_read_byte
+.type k_serial_read_byte, @function
+k_serial_read_byte:
+    mov $0x3fd, %dx
+    test %rdi, %rdi
+    jz .Lserial_poll
+.Lserial_wait:
+    in %dx, %al
+    test $1, %al
+    jz .Lserial_wait
+    jmp .Lserial_read
+.Lserial_poll:
+    in %dx, %al
+    test $1, %al
+    jz .Lserial_none
+.Lserial_read:
+    mov $0x3f8, %dx
+    in %dx, %al
+    movzbl %al, %eax
+    ret
+.Lserial_none:
+    mov $-1, %rax
+    ret
+.size k_serial_read_byte, .-k_serial_read_byte
+
+.global k_serial_input_pending
+.type k_serial_input_pending, @function
+k_serial_input_pending:
+    mov $0x3fd, %dx
+    in %dx, %al
+    and $1, %al
+    movzbl %al, %eax
+    ret
+.size k_serial_input_pending, .-k_serial_input_pending
 
 .global k_serial_write_byte
 .type k_serial_write_byte, @function
@@ -32,6 +87,11 @@ k_serial_write_ptr:
     cmp %r12, %r13
     jae .Lserial_ptr_done
     mov (%rbx,%r13,1), %r14b
+    mov $0x3fd, %dx
+.Lserial_tx_wait:
+    in %dx, %al
+    test $0x20, %al
+    jz .Lserial_tx_wait
     mov %r14b, %al
     mov $0x3f8, %dx
     out %al, %dx
@@ -364,6 +424,13 @@ k_pit_init:
     sti
     ret
 .size k_pit_init, .-k_pit_init
+
+.global k_timer_ticks
+.type k_timer_ticks, @function
+k_timer_ticks:
+    mov pit_ticks(%rip), %rax
+    ret
+.size k_timer_ticks, .-k_timer_ticks
 
 .global k_mem_copy
 .type k_mem_copy, @function
