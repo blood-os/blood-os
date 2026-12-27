@@ -1,7 +1,7 @@
 namespace kernel;
 
 /// Kernel buffers and per-task memory state live in the fixed kernel state block. No heap or
-/// pointer casts are needed: all userspace addresses are translated through the current CR3.
+/// pointer casts are needed: userspace addresses are translated through the current page tables.
 priv const LOAD_HEADER: u64 = 49152
 priv const LOAD_HEADER_BYTES: u64 = 4096
 pub const INTERP_PATH: u64 = 53248
@@ -70,7 +70,8 @@ pub fn load_elf(ino: u64, requested_base: u64, mut pmm: Pmm, mut vmm: Vmm) -> El
     if got < 64u64 { return no_elf() }
     if Mem.read32(header) & 0xffffffffu64 != 0x464c457fu64 { return no_elf() }
     if Mem.read8(header + 4u64) != 2u64 { return no_elf() }
-    if Mem.read16(header + 18u64) != 62u64 { return no_elf() }
+    let expected_machine = if Mem.arch() != 0u64 { 183u64 } else { 62u64 }
+    if Mem.read16(header + 18u64) != expected_machine { return no_elf() }
     let kind = Mem.read16(header + 16u64)
     let entry_offset = Mem.read64(header + 24u64)
     let phoff = Mem.read64(header + 32u64)
@@ -209,7 +210,7 @@ priv fn init_bash_stack(main: ElfInfo, interpreter_base: u64) -> u64 needs { Mem
 
     let kinds: [u64; 15] = [3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 11u64, 12u64,
         13u64, 14u64, 23u64, 25u64, 31u64, 0u64]
-    let values: [u64; 15] = [main.phdr, 56u64, main.phnum, 4096u64, interpreter_base, 0u64,
+    let values: [u64; 15] = [main.phdr, main.phentsize, main.phnum, 4096u64, interpreter_base, 0u64,
         main.entry, 0u64, 0u64, 0u64, 0u64, 0u64, random, arg0, 0u64]
     for i in 0..15u64 {
         Mem.write64(rsp + 64u64 + i * 16u64, kinds[i])
@@ -388,7 +389,8 @@ priv fn load_image(mut pmm: Pmm, mut vmm: Vmm, image: u64, image_end: u64) -> El
     if image_end <= image || image_end - image < 64u64 { return no_elf() }
     if elf64_u64(image, 0u64) & 0xffffffffu64 != 0x464c457fu64 { return no_elf() }
     if (elf64_u64(image, 4u64) & 0xffu64) != 2u64 { return no_elf() }
-    if (elf64_u64(image, 18u64) & 0xffffu64) != 62u64 { return no_elf() }
+    let expected_machine = if Mem.arch() != 0u64 { 183u64 } else { 62u64 }
+    if (elf64_u64(image, 18u64) & 0xffffu64) != expected_machine { return no_elf() }
     let entry = elf64_u64(image, 24u64)
     let phoff = elf64_u64(image, 32u64)
     let phentsize = elf64_u64(image, 54u64) & 0xffffu64
@@ -427,8 +429,9 @@ pub fn map_stack(mut pmm: Pmm, mut vmm: Vmm, stack_base: u64) -> bool needs { Me
 priv fn init_user_stack(stack_top: u64, phdr: u64, phnum: u64, phentsize: u64) -> u64 needs { Mem } {
     let rsp = stack_top - 0x200u64
     let random = stack_top - 0x20u64
+    let arg0 = put_user_string(random, b"fork-demo")
     Mem.write64(rsp, 1u64)
-    Mem.write64(rsp + 8u64, 0u64)
+    Mem.write64(rsp + 8u64, arg0)
     Mem.write64(rsp + 16u64, 0u64)
     Mem.write64(rsp + 24u64, 0u64)
     let kinds: [u64; 10] = [3u64, 4u64, 5u64, 6u64, 11u64, 12u64, 13u64, 14u64, 23u64, 25u64]

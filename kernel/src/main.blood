@@ -1,7 +1,7 @@
 namespace kernel;
 
-/// The small x86 platform layer. Blood owns the kernel policy and syscall semantics; C is limited
-/// to port I/O, the boot stack and the freestanding runtime shims needed by the interim runtime.
+/// The small architecture platform layer. Blood owns the kernel policy and syscall semantics; the
+/// assembly backends provide the boot stack, machine I/O and freestanding runtime shims.
 extern service Hal {
     fn serial_init() = "k_serial_init"
     fn serial_write(fd: u64, data: [u8], len: u64) -> u64 = "k_serial_write"
@@ -21,16 +21,18 @@ extern service Hal {
     fn scheduler_current() -> u64 = "k_scheduler_current"
 }
 
-/// Linux x86-64 syscall numbers used by the first userspace ABI. The dispatcher deliberately
-/// lives in Blood so syscall policy and error values are testable without the platform layer.
+/// The dispatcher retains its original internal x86-64 numbering and normalizes the AArch64 generic
+/// Linux ABI at entry. Policy and error values remain testable without the platform layer.
 @export("blood_kernel_main") pub fn blood_kernel_main() -> u64 needs { Hal, Mem, Io } {
     Hal.serial_init()
     let banner = b"blood-os microkernel\n"
     Hal.serial_write(1u64, banner, banner.len)
 
+    let physical_base = Mem.physical_base()
     let reserved = Mem.kernel_end()
-    let reserved = if reserved < 0x3000000u64 { 0x3000000u64 } else { reserved }
-    let pmm = Pmm.new(Mem.memory_size(), reserved)
+    let minimum_reserved = physical_base + 0x3000000u64
+    let reserved = if reserved < minimum_reserved { minimum_reserved } else { reserved }
+    let pmm = Pmm.new_at(Mem.memory_size(), reserved - physical_base, physical_base)
     let initial_free = pmm.free_count()
     let allocated = pmm.alloc_page()
     if allocated == 0u64 || pmm.free_count() + 1u64 != initial_free {

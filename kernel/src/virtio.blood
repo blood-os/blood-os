@@ -25,18 +25,25 @@ priv const STATE_CAPACITY: u64 = 8
 priv const STATE_AVAIL_INDEX: u64 = 32
 priv const STATE_LAST_USED: u64 = 40
 
+priv fn virtio_mmio_window() -> u64 needs { Mem } {
+    if Mem.arch() != 0u64 { 0x100200000u64 } else { VIRTIO_MMIO_BASE }
+}
+
 pub fn virtio_state_addr() -> u64 needs { Io } { Io.state() }
 pub fn virtio_slot() -> u64 needs { Io, Mem } { Mem.read32(Io.state() + STATE_SLOT) }
 pub fn virtio_initialized() -> bool needs { Io, Mem } { Mem.read32(Io.state() + STATE_READY) != 0u64 }
 pub fn virtio_capacity() -> u64 needs { Io, Mem } { Mem.read64(Io.state() + STATE_CAPACITY) }
 priv fn virtio_mmio_base() -> u64 needs { Io, Mem } {
-    VIRTIO_MMIO_BASE + virtio_slot() * VIRTIO_MMIO_STRIDE
+    virtio_mmio_window() + virtio_slot() * VIRTIO_MMIO_STRIDE
 }
 
 /// Scan the microvm virtio-mmio slots for a block device, returning the 1-based slot number.
 pub fn virtio_probe() -> u64 needs { Io, Mem } {
-    for i in 0..VIRTIO_MMIO_SLOTS {
-        let base = VIRTIO_MMIO_BASE + i * VIRTIO_MMIO_STRIDE
+    // QEMU's microvm exposes 24 slots; the arm64 virt machine exposes 32 and
+    // attaches an explicitly requested virtio-blk-device to the last one.
+    let slots = if Mem.arch() != 0u64 { 32u64 } else { VIRTIO_MMIO_SLOTS }
+    for i in 0..slots {
+        let base = virtio_mmio_window() + i * VIRTIO_MMIO_STRIDE
         if Io.mmio_read32(base) == VIRTIO_MMIO_MAGIC && Io.mmio_read32(base + 4u64) == 1u64 {
             if Io.mmio_read32(base + 8u64) == VIRTIO_DEVICE_BLK {
                 Mem.write32(Io.state() + STATE_SLOT, i)

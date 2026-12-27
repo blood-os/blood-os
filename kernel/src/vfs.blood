@@ -378,7 +378,7 @@ pub fn vfs_fd_close(fd: u64) -> u64 needs { Io, Mem } {
     0u64
 }
 
-/// Fill the musl x86_64 kstat layout. All timestamps and reserved bytes remain zero.
+/// Fill the target musl kstat layout. All timestamps and reserved bytes remain zero.
 pub fn vfs_fd_stat(fd: u64, out: u64) -> u64 needs { Io, Mem } {
     if !vfs_fd_usable(fd) { return vfs_error(VFS_EBADF) }
     let ino = Mem.read64(vfs_fd_entry(fd) + 8u64)
@@ -393,18 +393,31 @@ pub fn vfs_fd_stat(fd: u64, out: u64) -> u64 needs { Io, Mem } {
     let size = inode.size
     let blocks = Mem.read32(inode.block + ext2.INODE_BLOCKS_512)
 
-    Mem.zero(out, VFS_STAT_BYTES)
+    let stat_bytes = if Mem.arch() != 0u64 { 128u64 } else { VFS_STAT_BYTES }
+    Mem.zero(out, stat_bytes)
     Mem.write64(out, 0u64)                 // st_dev
     Mem.write64(out + 8u64, inode.ino)     // st_ino
-    Mem.write64(out + 16u64, links)        // st_nlink
-    Mem.write32(out + 24u64, mode)         // st_mode
-    Mem.write32(out + 28u64, uid)          // st_uid
-    Mem.write32(out + 32u64, gid)          // st_gid
-    // out + 36 is pad0, already zero.
-    Mem.write64(out + 40u64, 0u64)         // st_rdev
-    Mem.write64(out + 48u64, size)         // st_size
-    Mem.write64(out + 56u64, 4096u64)      // st_blksize
-    Mem.write64(out + 64u64, blocks)       // st_blocks
+    if Mem.arch() != 0u64 {
+        // AArch64 asm-generic LP64 kstat.
+        Mem.write32(out + 16u64, mode)     // st_mode
+        Mem.write32(out + 20u64, links)    // st_nlink
+        Mem.write32(out + 24u64, uid)      // st_uid
+        Mem.write32(out + 28u64, gid)      // st_gid
+        Mem.write64(out + 32u64, 0u64)     // st_rdev
+        Mem.write64(out + 48u64, size)     // st_size
+        Mem.write32(out + 56u64, 4096u64)  // st_blksize
+        Mem.write64(out + 64u64, blocks)   // st_blocks
+    } else {
+        Mem.write64(out + 16u64, links)    // st_nlink
+        Mem.write32(out + 24u64, mode)     // st_mode
+        Mem.write32(out + 28u64, uid)      // st_uid
+        Mem.write32(out + 32u64, gid)      // st_gid
+        // out + 36 is pad0, already zero.
+        Mem.write64(out + 40u64, 0u64)     // st_rdev
+        Mem.write64(out + 48u64, size)     // st_size
+        Mem.write64(out + 56u64, 4096u64)  // st_blksize
+        Mem.write64(out + 64u64, blocks)   // st_blocks
+    }
     0u64
 }
 

@@ -1,3 +1,4 @@
 /build
+/build-aarch64
 .DS_Store
 .cache/

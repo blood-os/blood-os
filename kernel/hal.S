@@ -547,4 +547,115 @@ k_trigger_pf:
     ret
 .size k_trigger_pf, .-k_trigger_pf
 
+/* Architecture-neutral services used by the shared Blood memory and syscall policy. */
+.global k_physical_base
+.type k_physical_base, @function
+k_physical_base:
+    xor %eax, %eax
+    ret
+.size k_physical_base, .-k_physical_base
+
+.global k_arch
+.type k_arch, @function
+k_arch:
+    xor %eax, %eax
+    ret
+.size k_arch, .-k_arch
+
+.section .rodata
+.align 8
+frame_offsets:
+    .quad 112, 72, 80, 88, 40, 56, 48
+
+.text
+.global k_frame_read
+.type k_frame_read, @function
+k_frame_read:
+    lea frame_offsets(%rip), %rcx
+    mov (%rcx,%rsi,8), %rax
+    mov (%rdi,%rax), %rax
+    ret
+.size k_frame_read, .-k_frame_read
+
+.global k_table_entry
+.type k_table_entry, @function
+k_table_entry:
+    mov %rdi, %rax
+    movabs $0x000ffffffffff000, %rcx
+    and %rcx, %rax
+    or $3, %rax
+    and $4, %rsi
+    or %rsi, %rax
+    ret
+.size k_table_entry, .-k_table_entry
+
+.global k_table_user
+.type k_table_user, @function
+k_table_user:
+    mov %rdi, %rax
+    or $4, %rax
+    ret
+.size k_table_user, .-k_table_user
+
+.global k_make_leaf
+.type k_make_leaf, @function
+k_make_leaf:
+    mov %rdi, %rax
+    movabs $0x000ffffffffff000, %rcx
+    and %rcx, %rax
+    or %rsi, %rax
+    ret
+.size k_make_leaf, .-k_make_leaf
+
+.global k_replace_leaf
+.type k_replace_leaf, @function
+k_replace_leaf:
+    jmp k_make_leaf
+.size k_replace_leaf, .-k_replace_leaf
+
+.global k_leaf_flags
+.type k_leaf_flags, @function
+k_leaf_flags:
+    mov %rdi, %rax
+    movabs $0x8000000000000fff, %rcx
+    and %rcx, %rax
+    ret
+.size k_leaf_flags, .-k_leaf_flags
+
+.global k_large_flags
+.type k_large_flags, @function
+k_large_flags:
+    mov %rdi, %rax
+    movabs $0x8000000000000f7f, %rcx
+    and %rcx, %rax
+    ret
+.size k_large_flags, .-k_large_flags
+
+.global k_large_base
+.type k_large_base, @function
+k_large_base:
+    mov %rdi, %rax
+    movabs $0x000fffffe00000, %rcx
+    and %rcx, %rax
+    ret
+.size k_large_base, .-k_large_base
+
+.global k_is_large
+.type k_is_large, @function
+k_is_large:
+    xor %eax, %eax
+    test $0x80, %dil
+    setne %al
+    ret
+.size k_is_large, .-k_is_large
+
+.global k_is_user
+.type k_is_user, @function
+k_is_user:
+    xor %eax, %eax
+    test $4, %dil
+    setne %al
+    ret
+.size k_is_user, .-k_is_user
+
 .section .note.GNU-stack,"",@progbits
