@@ -15,6 +15,10 @@ extern service Hal {
     fn pit_init() = "k_pit_init"
     fn timer_ticks() -> u64 = "k_timer_ticks"
     fn set_fs_base(addr: u64) = "k_set_fs_base"
+    fn scheduler_fork(frame: u64, cr3: u64) -> u64 = "k_scheduler_fork"
+    fn scheduler_exec(frame: u64, entry: u64, stack: u64, cr3: u64) = "k_scheduler_exec"
+    fn scheduler_wait(frame: u64, pid: u64, status: u64, options: u64) -> u64 = "k_scheduler_wait"
+    fn scheduler_current() -> u64 = "k_scheduler_current"
 }
 
 /// Linux x86-64 syscall numbers used by the first userspace ABI. The dispatcher deliberately

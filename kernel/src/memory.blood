@@ -320,3 +320,102 @@ pub fn Vmm.translate(v: Vmm, virtual: u64) -> u64 needs { Mem } {
 
 pub fn Vmm.switch(v: Vmm) needs { Mem } { Mem.cr3_write(v.pml4) }
 pub fn Vmm.invalidate(v: Vmm, virtual: u64) needs { Mem } { Mem.invlpg(virtual) }
+
+/// Copy the user half of the low 1 GiB into a fresh address space. Supervisor identity mappings
+/// stay shared with the boot tables; every user leaf gets an independent physical page.
+pub fn Vmm.clone_user(src: Vmm, mut dst: Vmm, mut pmm: Pmm) -> bool needs { Mem } {
+    let src_pml4_entry = Mem.read64(src.pml4)
+    if src_pml4_entry & 1u64 == 0u64 { return true }
+    let src_pdpt = src_pml4_entry & VMM_ADDR_MASK
+    let src_pd_entry = Mem.read64(src_pdpt)
+    if src_pd_entry & 1u64 == 0u64 || src_pd_entry & 0x80u64 != 0u64 { return true }
+    let src_pd = src_pd_entry & VMM_ADDR_MASK
+
+    for pd_index in 0..512u64 {
+        let pd_entry = Mem.read64(src_pd + pd_index * 8u64)
+        if pd_entry & 1u64 == 0u64 { continue }
+        let virtual_base = pd_index * 0x200000u64
+        if pd_entry & 0x80u64 != 0u64 {
+            if pd_entry & 4u64 == 0u64 { continue }
+            let base = pd_entry & 0x000fffffe00000u64
+            for page_index in 0..512u64 {
+                let physical = pmm.alloc_page()
+                if physical == 0u64 { return false }
+                let source = base + page_index * 4096u64
+                Mem.copy(physical, source, 4096u64)
+                let flags = pd_entry & 0x8000000000000fffu64
+                if !Vmm.map_4k(mut dst, mut pmm, virtual_base + page_index * 4096u64, physical, flags) {
+                    let _ = pmm.free_page(physical)
+                    return false
+                }
+            }
+            continue
+        }
+
+        let src_pt = pd_entry & VMM_ADDR_MASK
+        for pt_index in 0..512u64 {
+            let entry = Mem.read64(src_pt + pt_index * 8u64)
+            if entry & 1u64 == 0u64 || entry & 4u64 == 0u64 { continue }
+            let physical = pmm.alloc_page()
+            if physical == 0u64 { return false }
+            Mem.copy(physical, entry & VMM_ADDR_MASK, 4096u64)
+            let virtual = virtual_base + pt_index * 4096u64
+            let flags = entry & 0x8000000000000fffu64
+            if !Vmm.map_4k(mut dst, mut pmm, virtual, physical, flags) {
+                let _ = pmm.free_page(physical)
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Release an isolated task address space. This is called only after the CPU has switched to a
+/// different CR3. Only PDPT[0] is private and supported for user mappings in this bring-up.
+pub fn Vmm.from_cr3(cr3: u64) -> Vmm {
+    Vmm { pml4: cr3, pdpt: 0u64, pd: 0u64, pt: 0u64 }
+}
+
+pub fn Vmm.destroy_user(v: Vmm, mut pmm: Pmm) needs { Mem } {
+    if v.pml4 == 0u64 { return }
+    let pdpt_entry = Mem.read64(v.pml4)
+    if pdpt_entry & 1u64 != 0u64 {
+        let pdpt = pdpt_entry & VMM_ADDR_MASK
+        let pd_entry = Mem.read64(pdpt)
+        if pd_entry & 1u64 != 0u64 && pd_entry & 0x80u64 == 0u64 {
+            let pd = pd_entry & VMM_ADDR_MASK
+            for pd_index in 0..512u64 {
+                let entry = Mem.read64(pd + pd_index * 8u64)
+                if entry & 1u64 == 0u64 { continue }
+                if entry & 0x80u64 != 0u64 {
+                    if entry & 4u64 != 0u64 {
+                        let base = entry & 0x000fffffe00000u64
+                        for page_index in 0..512u64 {
+                            let _ = pmm.free_page(base + page_index * 4096u64)
+                        }
+                    }
+                    Mem.write64(pd + pd_index * 8u64, 0u64)
+                    continue
+                }
+                let pt = entry & VMM_ADDR_MASK
+                let boot_entry = Mem.read64(Mem.pd_addr() + pd_index * 8u64)
+                let shared_boot_pt = boot_entry & 1u64 != 0u64 && boot_entry & 0x80u64 == 0u64 &&
+                    (boot_entry & VMM_ADDR_MASK) == pt
+                if shared_boot_pt { continue }
+                for pt_index in 0..512u64 {
+                    let leaf = Mem.read64(pt + pt_index * 8u64)
+                    if leaf & 1u64 != 0u64 && leaf & 4u64 != 0u64 {
+                        let _ = pmm.free_page(leaf & VMM_ADDR_MASK)
+                    }
+                }
+                let _ = pmm.free_page(pt)
+                Mem.write64(pd + pd_index * 8u64, 0u64)
+            }
+            let _ = pmm.free_page(pd)
+            Mem.write64(pdpt, 0u64)
+        }
+        let _ = pmm.free_page(pdpt)
+        Mem.write64(v.pml4, 0u64)
+    }
+    let _ = pmm.free_page(v.pml4)
+}

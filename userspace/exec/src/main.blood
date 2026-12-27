@@ -1,0 +1,20 @@
+namespace userspace_exec;
+
+extern service UserOS {
+    fn write(fd: u64, data: [u8], len: u64) -> u64 = "user_write"
+    fn exit(status: u64) = "user_exit"
+}
+
+@export("user_exec_main") pub fn user_exec_main() -> u64 needs { UserOS } {
+    let child = b"fork demo: exec child\n"
+    let _ = UserOS.write(1u64, child, child.len)
+    UserOS.exit(0u64)
+    0u64
+}
+
+pub fn main() -> u8 {
+    provide { UserOS } {
+        let _ = user_exec_main()
+    }
+    0
+}

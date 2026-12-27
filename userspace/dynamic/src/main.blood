@@ -1,0 +1,20 @@
+namespace userspace_dynamic;
+
+extern service UserOS {
+    fn write(fd: u64, data: [u8], len: u64) -> u64 = "write"
+    fn exit(status: u64) = "_exit"
+}
+
+@export("user_dynamic_main") pub fn user_dynamic_main() -> u64 needs { UserOS } {
+    let child = b"fork demo: dynamic exec child\n"
+    let _ = UserOS.write(1u64, child, child.len)
+    UserOS.exit(0u64)
+    0u64
+}
+
+pub fn main() -> u8 {
+    provide { UserOS } {
+        let _ = user_dynamic_main()
+    }
+    0
+}

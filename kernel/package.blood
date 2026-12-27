@@ -6,7 +6,7 @@ Package {
         Dep { name: "ext2", source: .Path { path: "../pkg/ext2" } },
     ]
     ffi: Ffi {
-        symbols: ["k_*", "blood_kernel_main", "kernel_syscall", "kernel_exception", "kernel_timer_tick"]
+        symbols: ["k_*", "blood_kernel_main", "kernel_syscall", "kernel_exception", "kernel_timer_tick", "kernel_process_exit"]
         none: Link {
             c_sources: ["hal.S", "boot.S", "user_image.S", "musl_image.S", "scheduler.S"]
             ld_flags: ["-Wl,-T,kernel.ld", "-Wl,-e,_start"]

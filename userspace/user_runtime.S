@@ -9,6 +9,62 @@ user_write:
     ret
 .size user_write, .-user_write
 
+.global user_fork
+.type user_fork, @function
+user_fork:
+    mov $57, %rax
+    syscall
+    ret
+.size user_fork, .-user_fork
+
+.global user_execve
+.type user_execve, @function
+user_execve:
+    /* Blood slices are pointer/length pairs, while execve needs NUL-terminated strings. */
+    mov %rsi, %r8
+    mov %rcx, %r9
+    cmp $4095, %r8
+    ja .Luser_execve_big
+    cmp $255, %r9
+    ja .Luser_execve_big
+    sub $16384, %rsp
+    lea 64(%rsp), %r10
+    lea 8192(%rsp), %r11
+    mov %r11, (%rsp)
+    movq $0, 8(%rsp)
+    xor %ecx, %ecx
+.Luser_execve_path:
+    cmp %r8, %rcx
+    jae .Luser_execve_path_done
+    mov (%rdi,%rcx,1), %al
+    mov %al, (%r10,%rcx,1)
+    inc %rcx
+    jmp .Luser_execve_path
+.Luser_execve_path_done:
+    movb $0, (%r10,%r8,1)
+    mov %rdx, %rsi
+    xor %ecx, %ecx
+.Luser_execve_arg:
+    cmp %r9, %rcx
+    jae .Luser_execve_arg_done
+    mov (%rsi,%rcx,1), %al
+    mov %al, (%r11,%rcx,1)
+    inc %rcx
+    jmp .Luser_execve_arg
+.Luser_execve_arg_done:
+    movb $0, (%r11,%r9,1)
+    mov %r10, %rdi
+    mov %rsp, %rsi
+    xor %edx, %edx
+    mov $59, %rax
+    syscall
+    add $16384, %rsp
+    ret
+.Luser_execve_big:
+    mov $-7, %rax
+    ret
+.size user_execve, .-user_execve
+
 .global user_exit
 .type user_exit, @function
 user_exit:

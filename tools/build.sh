@@ -10,23 +10,34 @@ LLVM_SRC="$OUT/llvm-src"
 RT_BUILD="$OUT/rt-build"
 OSH_SRC="$OUT/osh-blood"
 OSH_IR="$OUT/osh-ir"
+DYNAMIC_IR="$OUT/user-dynamic-ir"
 MUSL_CC_WRAPPER="$OUT/musl-cc"
 SYSROOT="$OUT/sysroot"
 mkdir -p "$OUT"
 
-# Build userspace first: the kernel embeds this fixed-address ELF with `.incbin`.
-rm -rf "$OUT/user-ir" "$OUT/user-obj"
-mkdir -p "$OUT/user-obj"
+# Build the static Blood fork parent and exec child before the kernel and root filesystem.
+rm -rf "$OUT/user-ir" "$OUT/user-exec-ir" "$OUT/user-obj" "$OUT/user-exec-obj"
+mkdir -p "$OUT/user-obj" "$OUT/user-exec-obj"
 (cd "$ROOT" && env -u BLOOD_STD_STORE "$BLOOD" build userspace.main --target none-x64 --emit ir -o "$OUT/user-ir")
+(cd "$ROOT" && env -u BLOOD_STD_STORE "$BLOOD" build userspace_exec.main --target none-x64 --emit ir -o "$OUT/user-exec-ir")
 for f in "$OUT/user-ir"/[0-9]*.ll; do
     clang --target=x86_64-unknown-none -ffreestanding -fno-pic -mno-red-zone \
         -mgeneral-regs-only -O2 -c "$f" -o "$OUT/user-obj/$(basename "${f%.ll}").o"
 done
-clang --target=x86_64-unknown-none -ffreestanding -fno-pic -mno-red-zone \
-    -mgeneral-regs-only -O2 -c "$ROOT/userspace/user_runtime.S" -o "$OUT/user-obj/user_runtime.o"
+for f in "$OUT/user-exec-ir"/[0-9]*.ll; do
+    clang --target=x86_64-unknown-none -ffreestanding -fno-pic -mno-red-zone \
+        -mgeneral-regs-only -O2 -c "$f" -o "$OUT/user-exec-obj/$(basename "${f%.ll}").o"
+done
+for objdir in "$OUT/user-obj" "$OUT/user-exec-obj"; do
+    clang --target=x86_64-unknown-none -ffreestanding -fno-pic -mno-red-zone \
+        -mgeneral-regs-only -O2 -c "$ROOT/userspace/user_runtime.S" -o "$objdir/user_runtime.o"
+done
 clang --target=x86_64-unknown-none -ffreestanding -fno-pic -mno-red-zone \
     -mgeneral-regs-only -O2 -c "$ROOT/userspace/user_start.S" -o "$OUT/user-obj/user_start.o"
+clang --target=x86_64-unknown-none -ffreestanding -fno-pic -mno-red-zone \
+    -mgeneral-regs-only -O2 -c "$ROOT/userspace/user_exec_start.S" -o "$OUT/user-exec-obj/user_start.o"
 ld.lld -T "$ROOT/userspace/user.ld" --gc-sections -o "$OUT/init.elf" "$OUT/user-obj"/*.o
+ld.lld -T "$ROOT/userspace/user.ld" --gc-sections -o "$OUT/exec.elf" "$OUT/user-exec-obj"/*.o
 
 if [ ! -f "$MUSL_SRC/configure" ]; then
     rm -rf "$MUSL_SRC"
@@ -137,12 +148,26 @@ exec clang --target=x86_64-linux-musl \\
     --rtlib=compiler-rt --unwindlib=none -fuse-ld=lld "\$@"
 EOF
 chmod +x "$MUSL_CC_WRAPPER"
+
+# Link the dynamic Blood demo through musl's CRT and PT_INTERP, using the same IR bootstrap as osh.
+rm -rf "$DYNAMIC_IR"
+(
+    cd "$ROOT"
+    export BLOOD_TOOLCHAIN=local BLOOD_MUSL_SYSROOT="$MUSL_SYSROOT" BLOOD_CPU=generic
+    env -u BLOOD_STD_STORE "$BLOOD" build --release \
+        --target x86_64-unknown-linux-musl --emit ir userspace_dynamic.main -o "$DYNAMIC_IR"
+)
+(cd "$DYNAMIC_IR" && CC="$MUSL_CC_WRAPPER" JOBS="$(nproc)" sh ./bootstrap.sh)
+
 if [ ! -x "$OSH_IR/blood0" ]; then
     (cd "$OSH_IR" && CC="$MUSL_CC_WRAPPER" JOBS="$(nproc)" sh ./bootstrap.sh)
 fi
 
 rm -rf "$SYSROOT"
 mkdir -p "$SYSROOT/usr/bin" "$SYSROOT/lib" "$SYSROOT/bin" "$SYSROOT/etc" "$SYSROOT/root" "$SYSROOT/tmp"
+cp "$OUT/init.elf" "$SYSROOT/bin/fork-demo"
+cp "$OUT/exec.elf" "$SYSROOT/bin/exec-demo"
+cp "$DYNAMIC_IR/blood0" "$SYSROOT/bin/dynamic-exec-demo"
 cp "$OSH_IR/blood0" "$SYSROOT/usr/bin/bash"
 # musl's ld-musl-x86_64.so.1 is a symlink to libc.so; copy the actual file for both names.
 cp "$MUSL_SYSROOT/lib/libc.so" "$SYSROOT/lib/ld-musl-x86_64.so.1"

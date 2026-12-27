@@ -369,6 +369,7 @@ stack_top:
 
 .section .data
 .align 8
+.global user_rsp
 user_rsp:
     .quad 0
 .align 8

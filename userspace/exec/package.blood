@@ -1,0 +1,6 @@
+Package {
+    name: "userspace_exec"
+    entry: "userspace_exec.main"
+    src: "src"
+    ffi: Ffi { symbols: ["user_*", "user_exec_main"] }
+}

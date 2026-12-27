@@ -1,0 +1,6 @@
+Package {
+    name: "userspace_dynamic"
+    entry: "userspace_dynamic.main"
+    src: "src"
+    ffi: Ffi { symbols: ["user_*", "write", "_exit"] }
+}

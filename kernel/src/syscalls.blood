@@ -15,6 +15,9 @@ priv const ERR_NOTTY: u64 = 0xffffffffffffffe7
     let arg3 = Mem.read64(frame + 40u64)
     let arg4 = Mem.read64(frame + 56u64)
     let arg5 = Mem.read64(frame + 48u64)
+    if number == 57u64 { return process_fork(frame) }
+    if number == 61u64 { return Hal.scheduler_wait(frame, arg0, arg1, arg2) }
+    if number == 59u64 { return process_exec(frame, arg0, arg1, arg2) }
     dispatch(number, arg0, arg1, arg2, arg3, arg4, arg5)
 }
 
@@ -180,7 +183,8 @@ priv fn dispatch(number: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: 
         let _ = put_string(arg0 + 260u64, b"x86_64")
         return 0u64
     }
-    if number == 39u64 || number == 111u64 || number == 121u64 || number == 124u64 { return 1u64 }
+    if number == 39u64 { return Hal.scheduler_current() }
+    if number == 111u64 || number == 121u64 || number == 124u64 { return 1u64 }
     if number == 110u64 { return 0u64 }
     if number == 102u64 || number == 104u64 || number == 107u64 || number == 108u64 { return 0u64 }
     if number == 112u64 { return 1u64 }
@@ -251,8 +255,8 @@ priv fn dispatch(number: u64, arg0: u64, arg1: u64, arg2: u64, arg3: u64, arg4: 
         return ERR_INVAL
     }
     if number == 218u64 {
-        // set_tid_address: one single-threaded task has TID 1 in this bring-up.
-        return 1u64
+        // set_tid_address: each single-threaded process uses its scheduler slot as its TID.
+        return Hal.scheduler_current()
     }
     if number == 60u64 || number == 231u64 {
         // The assembly epilogue retires the current task and activates another one.

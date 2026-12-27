@@ -1,1 +1,1 @@
-Workspace { members: ["kernel", "userspace", "pkg/ext2", "tools/mkrootfs"] }
+Workspace { members: ["kernel", "userspace", "userspace/exec", "userspace/dynamic", "pkg/ext2", "tools/mkrootfs"] }

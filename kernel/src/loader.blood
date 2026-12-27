@@ -4,11 +4,11 @@ namespace kernel;
 /// pointer casts are needed: all userspace addresses are translated through the current CR3.
 priv const LOAD_HEADER: u64 = 49152
 priv const LOAD_HEADER_BYTES: u64 = 4096
-priv const INTERP_PATH: u64 = 53248
-priv const INTERP_PATH_BYTES: u64 = 256
+pub const INTERP_PATH: u64 = 53248
+pub const INTERP_PATH_BYTES: u64 = 256
 pub const MM_STATE_OFFSET: u64 = 40960
 pub const MM_STATE_STRIDE: u64 = 64
-pub const MM_SLOTS: u64 = 2
+pub const MM_SLOTS: u64 = 8
 pub const BASH_BASE: u64 = 0x10000000
 pub const INTERP_BASE: u64 = 0x20000000
 pub const BASH_STACK_BASE: u64 = 0x08000000
@@ -108,7 +108,8 @@ pub fn load_elf(ino: u64, requested_base: u64, mut pmm: Pmm, mut vmm: Vmm) -> El
     if addr_max <= addr_min || addr_min == 0xffffffffffffffffu64 { return no_elf() }
     let load_bias = if kind == 2u64 { 0u64 } else { requested_base - addr_min }
     let map_len = addr_max - addr_min
-    let mapped = map_anonymous(mut pmm, mut vmm, requested_base, map_len)
+    let map_start = if kind == 2u64 { addr_min } else { requested_base }
+    let mapped = map_anonymous(mut pmm, mut vmm, map_start, map_len)
     loader_stage(b"elf mapped=", if mapped { 1u64 } else { 0u64 })
     if !mapped { return no_elf() }
 
@@ -146,7 +147,18 @@ pub fn load_elf(ino: u64, requested_base: u64, mut pmm: Pmm, mut vmm: Vmm) -> El
         }
     }
     loader_stage(b"segments copied", 1u64)
-    let phdr = if phdr_vaddr != 0u64 { load_bias + phdr_vaddr } else { load_bias + phoff }
+    let phdr = if phdr_vaddr != 0u64 { load_bias + phdr_vaddr } else { 0u64 }
+    if phdr == 0u64 {
+        for i in 0..phnum {
+            let ph = header + phoff + i * phentsize
+            if Mem.read32(ph) != 1u64 { continue }
+            let offset = Mem.read64(ph + 8u64)
+            let filesz = Mem.read64(ph + 32u64)
+            if phoff >= offset && phoff + phnum * phentsize <= offset + filesz {
+                phdr = load_bias + Mem.read64(ph + 16u64) + phoff - offset
+            }
+        }
+    }
     ElfInfo {
         entry: load_bias + entry_offset,
         phdr,
@@ -206,8 +218,8 @@ priv fn init_bash_stack(main: ElfInfo, interpreter_base: u64) -> u64 needs { Mem
     rsp
 }
 
-/// Per-task mm state is indexed by CR3 rather than a scheduler-global pointer. This keeps the
-/// assembly scheduler unchanged and lets syscalls find the active address space from CR3.
+/// Per-task mm state is indexed by CR3 rather than a scheduler-global pointer, letting syscalls
+/// find the active address space without another assembly-to-Blood context argument.
 priv fn mm_state_base(slot: u64) -> u64 needs { Io } { Io.state() + MM_STATE_OFFSET + slot * MM_STATE_STRIDE }
 
 pub fn mm_init(cr3: u64, brk_start: u64, mmap_next: u64) needs { Io, Mem } {
@@ -222,6 +234,39 @@ pub fn mm_init(cr3: u64, brk_start: u64, mmap_next: u64) needs { Io, Mem } {
             Mem.write64(base + 24u64, mmap_next)
             return
         }
+        slot += 1u64
+    }
+}
+
+pub fn mm_fork(parent_cr3: u64, child_cr3: u64) -> bool needs { Io, Mem } {
+    let parent = 0u64
+    let slot = 0u64
+    while slot < MM_SLOTS {
+        let base = mm_state_base(slot)
+        if Mem.read64(base) == parent_cr3 { parent = base }
+        slot += 1u64
+    }
+    if parent == 0u64 { return false }
+    slot = 0u64
+    while slot < MM_SLOTS {
+        let base = mm_state_base(slot)
+        if Mem.read64(base) == 0u64 {
+            Mem.write64(base, child_cr3)
+            Mem.write64(base + 8u64, Mem.read64(parent + 8u64))
+            Mem.write64(base + 16u64, Mem.read64(parent + 16u64))
+            Mem.write64(base + 24u64, Mem.read64(parent + 24u64))
+            return true
+        }
+        slot += 1u64
+    }
+    false
+}
+
+pub fn mm_remove(cr3: u64) needs { Io, Mem } {
+    let slot = 0u64
+    while slot < MM_SLOTS {
+        let base = mm_state_base(slot)
+        if Mem.read64(base) == cr3 { Mem.write64(base, 0u64) }
         slot += 1u64
     }
 }
@@ -339,7 +384,7 @@ pub fn mm_brk(addr: u64) -> u64 needs { Io, Mem } {
 }
 
 priv fn load_image(mut pmm: Pmm, mut vmm: Vmm, image: u64, image_end: u64) -> ElfInfo needs { Mem } {
-    // Kept for the second, static scheduler witness task.
+    // Legacy loader for the embedded fixed-address scheduler witness images.
     if image_end <= image || image_end - image < 64u64 { return no_elf() }
     if elf64_u64(image, 0u64) & 0xffffffffu64 != 0x464c457fu64 { return no_elf() }
     if (elf64_u64(image, 4u64) & 0xffu64) != 2u64 { return no_elf() }
@@ -374,11 +419,11 @@ priv fn load_image(mut pmm: Pmm, mut vmm: Vmm, image: u64, image_end: u64) -> El
     ElfInfo { entry, phdr, phnum, phentsize, base: 0u64, end: 0u64, interp_offset: 0u64, interp_size: 0u64 }
 }
 
-priv fn map_stack(mut pmm: Pmm, mut vmm: Vmm, stack_base: u64) -> bool needs { Mem } {
+pub fn map_stack(mut pmm: Pmm, mut vmm: Vmm, stack_base: u64) -> bool needs { Mem } {
     map_anonymous(mut pmm, mut vmm, stack_base, 256u64 * 4096u64)
 }
 
-/// Construct the Linux initial stack expected by the static musl scheduler witness.
+/// Construct a minimal Linux initial stack for a static ELF entry point.
 priv fn init_user_stack(stack_top: u64, phdr: u64, phnum: u64, phentsize: u64) -> u64 needs { Mem } {
     let rsp = stack_top - 0x200u64
     let random = stack_top - 0x20u64
@@ -399,7 +444,7 @@ priv fn init_user_stack(stack_top: u64, phdr: u64, phnum: u64, phentsize: u64) -
     rsp
 }
 
-/// Load bash and its PT_INTERP into task 0, retain the static musl task as task 1, persist PMM,
+/// Load bash and its PT_INTERP into task 0 and the Blood fork demo into task 1, persist PMM,
 /// and enter the scheduler. The interpreter entry is task 0's entry; AT_ENTRY remains bash's.
 pub fn load_init(mut pmm: Pmm) -> u64 needs { Hal, Mem, Io } {
     let bash_fd = vfs_open_slice(b"/usr/bin/bash")
@@ -431,17 +476,24 @@ pub fn load_init(mut pmm: Pmm) -> u64 needs { Hal, Mem, Io } {
     let _ = vfs_fd_close(bash_fd)
     let _ = vfs_fd_close(interp_fd)
 
-    // The second task remains the original static musl program for preemption verification.
+    // The second task is the small Blood fork/exec demonstration. It runs alongside the shell so
+    // the existing interactive bring-up remains available while process creation is tested.
+    let demo_fd = vfs_open_slice(b"/bin/fork-demo")
+    if demo_fd >= 0xfffffffffffff000u64 { return 0u64 }
+    let demo_ino = vfs_fd_inode(demo_fd)
     let vmm1 = Vmm.new_isolated(mut pmm)
     if !Vmm.is_valid(vmm1) { return 0u64 }
-    let info1 = load_image(mut pmm, mut vmm1, Mem.musl_image1_start(), Mem.musl_image1_end())
-    loader_stage(b"witness entry=", info1.entry)
-    if info1.entry == 0u64 || !map_stack(mut pmm, mut vmm1, 0x500000u64) { return 0u64 }
+    let info1 = load_elf(demo_ino, 0u64, mut pmm, mut vmm1)
+    loader_stage(b"demo entry=", info1.entry)
+    if info1.entry == 0u64 || info1.interp_size != 0u64 ||
+            !map_stack(mut pmm, mut vmm1, BASH_STACK_BASE) { return 0u64 }
+    let _ = vfs_fd_close(demo_fd)
     Vmm.switch(vmm1)
-    let stack1 = init_user_stack(0x504000u64, info1.phdr, info1.phnum, info1.phentsize)
+    let stack1 = init_user_stack(BASH_STACK_BASE + 256u64 * 4096u64,
+        info1.phdr, info1.phnum, info1.phentsize)
 
     mm_init(Vmm.cr3(vmm0), main.end, MMAP_BASE)
-    mm_init(Vmm.cr3(vmm1), 0x2100000u64, MMAP_BASE)
+    mm_init(Vmm.cr3(vmm1), info1.end, MMAP_BASE)
     Vmm.switch(vmm0)
     let stack0 = init_bash_stack(main, interpreter.base)
     pmm.save(Io.state() + PMM_STATE_OFFSET)

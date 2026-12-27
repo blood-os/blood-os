@@ -1,0 +1,225 @@
+namespace kernel;
+
+priv const PROCESS_ERR_NOEXEC: u64 = 0xfffffffffffffff8u64
+priv const PROCESS_ERR_2BIG: u64 = 0xfffffffffffffff9u64
+priv const PROCESS_ERR_NOMEM: u64 = 0xfffffffffffffff4u64
+priv const PROCESS_ERR_AGAIN: u64 = 0xfffffffffffffff5u64
+priv const PROCESS_MAX_ARGS: u64 = 32
+priv const PROCESS_STRING_BYTES: u64 = 4096
+priv const PROCESS_STRING_MAX: u64 = 256
+priv const PROCESS_STRINGS_OFFSET: u64 = 69632
+priv const PROCESS_ARGV_OFFSET: u64 = 73728
+priv const PROCESS_ENVP_OFFSET: u64 = 74240
+pub const PROCESS_STACK_BASE: u64 = 0x08000000
+priv const PROCESS_STACK_BYTES: u64 = 256u64 * 4096u64
+
+/// Duplicate the current user pages and register a child context copied from the live syscall
+/// frame. Descriptor tables and cwd intentionally remain shared while the VFS is single-instance.
+pub fn process_fork(frame: u64) -> u64 needs { Hal, Io, Mem } {
+    let parent = Vmm.current()
+    let pmm = Pmm.load(Io.state() + PMM_STATE_OFFSET)
+    let child = Vmm.new_isolated(mut pmm)
+    if !Vmm.is_valid(child) { return PROCESS_ERR_NOMEM }
+    if !Vmm.clone_user(parent, mut child, mut pmm) {
+        Vmm.destroy_user(child, mut pmm)
+        pmm.save(Io.state() + PMM_STATE_OFFSET)
+        return PROCESS_ERR_NOMEM
+    }
+    let child_cr3 = Vmm.cr3(child)
+    if !mm_fork(Mem.cr3_read(), child_cr3) {
+        Vmm.destroy_user(child, mut pmm)
+        pmm.save(Io.state() + PMM_STATE_OFFSET)
+        return PROCESS_ERR_AGAIN
+    }
+    pmm.save(Io.state() + PMM_STATE_OFFSET)
+    let slot = Hal.scheduler_fork(frame, child_cr3)
+    if slot == 0u64 {
+        mm_remove(child_cr3)
+        Vmm.destroy_user(child, mut pmm)
+        pmm.save(Io.state() + PMM_STATE_OFFSET)
+        return PROCESS_ERR_AGAIN
+    }
+    slot
+}
+
+priv fn copy_exec_string(top: u64, source: u64) -> u64 needs { Mem } {
+    let len = 0u64
+    while Mem.read8(source + len) != 0u64 { len += 1u64 }
+    let destination = top - len - 1u64
+    for i in 0..(len + 1u64) {
+        Mem.write8(destination + i, Mem.read8(source + i))
+    }
+    destination
+}
+
+/// Build argc/argv/envp and the ELF auxv expected at the entry point. The argument strings were
+/// copied into kernel state before the old address space was released.
+priv fn build_exec_stack(main: ElfInfo, interpreter_base: u64, argc: u64, envc: u64) -> u64 needs { Io, Mem } {
+    let argv = Io.state() + PROCESS_ARGV_OFFSET
+    let envp = Io.state() + PROCESS_ENVP_OFFSET
+    let top = PROCESS_STACK_BASE + PROCESS_STACK_BYTES
+    let i = argc
+    while i > 0u64 {
+        i -= 1u64
+        let source = Mem.read64(argv + i * 8u64)
+        let destination = copy_exec_string(top, source)
+        Mem.write64(argv + i * 8u64, destination)
+        top = destination
+    }
+    let i = envc
+    while i > 0u64 {
+        i -= 1u64
+        let source = Mem.read64(envp + i * 8u64)
+        let destination = copy_exec_string(top, source)
+        Mem.write64(envp + i * 8u64, destination)
+        top = destination
+    }
+    let random = top - 16u64
+    for i in 0..16u64 { Mem.write8(random + i, (i * 17u64 + 3u64) & 0xffu64) }
+    top = random
+
+    let rsp = (top - (34u64 + argc + envc) * 8u64) & 0xfffffffffffffff0u64
+    Mem.write64(rsp, argc)
+    let out = rsp + 8u64
+    for i in 0..argc {
+        Mem.write64(out + i * 8u64, Mem.read64(argv + i * 8u64))
+    }
+    let out = out + (argc + 1u64) * 8u64
+    for i in 0..envc {
+        Mem.write64(out + i * 8u64, Mem.read64(envp + i * 8u64))
+    }
+    let out = out + (envc + 1u64) * 8u64
+    let kinds: [u64; 15] = [3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 11u64, 12u64,
+        13u64, 14u64, 23u64, 25u64, 31u64, 0u64]
+    let values: [u64; 15] = [main.phdr, main.phentsize, main.phnum, 4096u64,
+        interpreter_base, 0u64, main.entry, 0u64, 0u64, 0u64, 0u64, 0u64,
+        random, Mem.read64(argv), 0u64]
+    for i in 0..15u64 {
+        Mem.write64(out + i * 16u64, kinds[i])
+        Mem.write64(out + i * 16u64 + 8u64, values[i])
+    }
+    rsp
+}
+
+/// Release an exited task after the scheduler has switched to another address space.
+@export("kernel_process_exit") pub fn kernel_process_exit(cr3: u64) -> u64 needs { Io, Mem } {
+    mm_remove(cr3)
+    let pmm = Pmm.load(Io.state() + PMM_STATE_OFFSET)
+    Vmm.destroy_user(Vmm.from_cr3(cr3), mut pmm)
+    pmm.save(Io.state() + PMM_STATE_OFFSET)
+    0u64
+}
+
+/// Execute an x86-64 ELF from the root filesystem, including its PT_INTERP when present. The new
+/// images and stack are completed before the old CR3 is destroyed; entry is the interpreter for
+/// dynamic executables and the main image otherwise.
+pub fn process_exec(frame: u64, path: u64, argv: u64, envp: u64) -> u64 needs { Hal, Io, Mem } {
+    let strings = Io.state() + PROCESS_STRINGS_OFFSET
+    let argv_copy = Io.state() + PROCESS_ARGV_OFFSET
+    let envp_copy = Io.state() + PROCESS_ENVP_OFFSET
+    let string_used = 0u64
+    let argc = 0u64
+    while argv != 0u64 && argc < PROCESS_MAX_ARGS {
+        let source = Mem.read64(argv + argc * 8u64)
+        if source == 0u64 { break }
+        let len = 0u64
+        while len < PROCESS_STRING_MAX && Mem.read8(source + len) != 0u64 { len += 1u64 }
+        if len >= PROCESS_STRING_MAX || string_used + len + 1u64 > PROCESS_STRING_BYTES {
+            return PROCESS_ERR_2BIG
+        }
+        for i in 0..(len + 1u64) {
+            Mem.write8(strings + string_used + i, Mem.read8(source + i))
+        }
+        Mem.write64(argv_copy + argc * 8u64, strings + string_used)
+        string_used += len + 1u64
+        argc += 1u64
+    }
+    if argv != 0u64 && argc == PROCESS_MAX_ARGS && Mem.read64(argv + argc * 8u64) != 0u64 {
+        return PROCESS_ERR_2BIG
+    }
+
+    let envc = 0u64
+    while envp != 0u64 && envc < PROCESS_MAX_ARGS {
+        let source = Mem.read64(envp + envc * 8u64)
+        if source == 0u64 { break }
+        let len = 0u64
+        while len < PROCESS_STRING_MAX && Mem.read8(source + len) != 0u64 { len += 1u64 }
+        if len >= PROCESS_STRING_MAX || string_used + len + 1u64 > PROCESS_STRING_BYTES {
+            return PROCESS_ERR_2BIG
+        }
+        for i in 0..(len + 1u64) {
+            Mem.write8(strings + string_used + i, Mem.read8(source + i))
+        }
+        Mem.write64(envp_copy + envc * 8u64, strings + string_used)
+        string_used += len + 1u64
+        envc += 1u64
+    }
+    if envp != 0u64 && envc == PROCESS_MAX_ARGS && Mem.read64(envp + envc * 8u64) != 0u64 {
+        return PROCESS_ERR_2BIG
+    }
+
+    let fd = vfs_open_addr(path)
+    if fd >= 0xfffffffffffff000u64 { return fd }
+    let ino = vfs_fd_inode(fd)
+    let old = Vmm.current()
+    let old_cr3 = Mem.cr3_read()
+    let pmm = Pmm.load(Io.state() + PMM_STATE_OFFSET)
+    let new = Vmm.new_isolated(mut pmm)
+    if !Vmm.is_valid(new) {
+        let _ = vfs_fd_close(fd)
+        return PROCESS_ERR_NOMEM
+    }
+    let main = load_elf(ino, BASH_BASE, mut pmm, mut new)
+    if main.entry == 0u64 || main.interp_size >= INTERP_PATH_BYTES {
+        let _ = vfs_fd_close(fd)
+        Vmm.destroy_user(new, mut pmm)
+        pmm.save(Io.state() + PMM_STATE_OFFSET)
+        return PROCESS_ERR_NOEXEC
+    }
+    let entry = main.entry
+    let interpreter_base = 0u64
+    if main.interp_size != 0u64 {
+        let interp_path = Io.state() + INTERP_PATH
+        let path_len = rootfs_read_inode(ino, main.interp_offset, interp_path, main.interp_size)
+        if path_len != main.interp_size || path_len == 0u64 {
+            let _ = vfs_fd_close(fd)
+            Vmm.destroy_user(new, mut pmm)
+            pmm.save(Io.state() + PMM_STATE_OFFSET)
+            return PROCESS_ERR_NOEXEC
+        }
+        Mem.write8(interp_path + path_len, 0u64)
+        let interp_fd = vfs_open_addr(interp_path)
+        if interp_fd >= 0xfffffffffffff000u64 {
+            let _ = vfs_fd_close(fd)
+            Vmm.destroy_user(new, mut pmm)
+            pmm.save(Io.state() + PMM_STATE_OFFSET)
+            return interp_fd
+        }
+        let interpreter = load_elf(vfs_fd_inode(interp_fd), INTERP_BASE, mut pmm, mut new)
+        let _ = vfs_fd_close(interp_fd)
+        if interpreter.entry == 0u64 || interpreter.interp_size != 0u64 {
+            let _ = vfs_fd_close(fd)
+            Vmm.destroy_user(new, mut pmm)
+            pmm.save(Io.state() + PMM_STATE_OFFSET)
+            return PROCESS_ERR_NOEXEC
+        }
+        entry = interpreter.entry
+        interpreter_base = interpreter.base
+    }
+    if !map_stack(mut pmm, mut new, PROCESS_STACK_BASE) {
+        let _ = vfs_fd_close(fd)
+        Vmm.destroy_user(new, mut pmm)
+        pmm.save(Io.state() + PMM_STATE_OFFSET)
+        return PROCESS_ERR_NOMEM
+    }
+    let _ = vfs_fd_close(fd)
+    let new_cr3 = Vmm.cr3(new)
+    mm_remove(old_cr3)
+    Vmm.switch(new)
+    let stack = build_exec_stack(main, interpreter_base, argc, envc)
+    mm_init(new_cr3, main.end, MMAP_BASE)
+    Vmm.destroy_user(old, mut pmm)
+    pmm.save(Io.state() + PMM_STATE_OFFSET)
+    Hal.scheduler_exec(frame, entry, stack, new_cr3)
+    0u64
+}
