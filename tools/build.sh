@@ -45,7 +45,7 @@ MUSL_SHARED_BUILD="$OUT/musl-shared-build"
 LLVM_SRC="$ROOT/build/llvm-src"
 RT_BUILD="$OUT/rt-build"
 OSH_SRC="$OUT/osh-blood"
-OSH_REV=55fedcbd4ee77d342ed955ba52cd44ef34a9775c
+OSH_REV=63b255de367b50f7054dd07dca062507adf101e3
 OSH_IR="$OUT/osh-ir"
 DYNAMIC_IR="$OUT/user-dynamic-ir"
 MUSL_CC_WRAPPER="$OUT/musl-cc"
@@ -166,6 +166,10 @@ if [ ! -f "$OSH_SRC/workspace.blood" ] || [ "$(git -C "$OSH_SRC" rev-parse HEAD 
     git clone --filter=blob:none --no-checkout https://github.com/oneshell-sh/osh-blood.git "$OSH_SRC"
     git -C "$OSH_SRC" checkout "$OSH_REV"
 fi
+# Adapt osh-blood to BLOOD_TOOLCHAIN=local: drop unsupported `batches:` and pin .Blood deps by Git rev.
+git -C "$OSH_SRC" reset --hard "$OSH_REV"
+git -C "$OSH_SRC" clean -fdq
+git -C "$OSH_SRC" apply "$ROOT/tools/osh-blood-local.patch"
 OSH_REBUILD=0
 if [ ! -f "$OSH_IR/MANIFEST.txt" ] || ! grep -q "^target: $MUSL_TARGET$" "$OSH_IR/MANIFEST.txt"; then
     OSH_REBUILD=1
@@ -188,13 +192,22 @@ fi
 cat > "$MUSL_CC_WRAPPER" <<EOF
 #!/bin/sh
 CLANG_RESOURCE=\$(clang --print-resource-dir)
-exec clang --target=$MUSL_TARGET \\
-    --sysroot="$MUSL_SYSROOT" \\
-    -isystem "$MUSL_SYSROOT/include" \\
-    -isystem "\$CLANG_RESOURCE/include" \\
-    -L"$MUSL_SYSROOT/lib" \\
-    -resource-dir="$MUSL_SYSROOT" \\
-    --rtlib=compiler-rt --unwindlib=none -fuse-ld=lld "\$@"
+need_include=0
+need_link=1
+for arg in "\$@"; do
+    case "\$arg" in
+        -c|-S|-E) need_link=0 ;;
+        *.c|*.cc|*.cpp|*.S) need_include=1 ;;
+    esac
+done
+set -- --target=$MUSL_TARGET --sysroot="$MUSL_SYSROOT" -resource-dir="$MUSL_SYSROOT" "\$@"
+if [ "\$need_include" = 1 ]; then
+    set -- -isystem "$MUSL_SYSROOT/include" -isystem "\$CLANG_RESOURCE/include" "\$@"
+fi
+if [ "\$need_link" = 1 ]; then
+    set -- -L"$MUSL_SYSROOT/lib" --rtlib=compiler-rt --unwindlib=none -fuse-ld=lld "\$@"
+fi
+exec clang "\$@"
 EOF
 chmod +x "$MUSL_CC_WRAPPER"
 

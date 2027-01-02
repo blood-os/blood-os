@@ -1,0 +1,159 @@
+diff --git a/app/package.blood b/app/package.blood
+index 55d5648..ee5b03b 100644
+--- a/app/package.blood
++++ b/app/package.blood
+@@ -11,12 +11,12 @@ Package {
+         Dep { name: "osh.jit", allow_ffi: true }
+         Dep { name: "osh.runtime", caps: [.Fs, .Env, .Stdio, .Process] }
+         Dep { name: "osh.zle", caps: [.Fs, .Env, .Stdio, .Process] }
+-        Dep { name: "jsonrpc", source: .Blood }
+-        Dep { name: "mcp", source: .Blood }
+-        Dep { name: "mcp.tasks", source: .Blood }
++        Dep { name: "jsonrpc", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309", path: "pkg/jsonrpc" } }
++        Dep { name: "mcp", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309", path: "pkg/mcp" } }
++        Dep { name: "mcp.tasks", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309", path: "pkg/mcp/tasks" } }
+     ]
+     test_deps: [
+-        Dep { name: "mcp.client", source: .Blood }
+-        Dep { name: "mcp.testing", source: .Blood }
++        Dep { name: "mcp.client", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309", path: "pkg/mcp/client" } }
++        Dep { name: "mcp.testing", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309", path: "pkg/mcp/testing" } }
+     ]
+ }
+diff --git a/osh/jit/package.blood b/osh/jit/package.blood
+index 64ad1ec..5c76f1a 100644
+--- a/osh/jit/package.blood
++++ b/osh/jit/package.blood
+@@ -8,7 +8,7 @@ Package {
+         Dep { name: "osh" }
+     ]
+     test_deps: [
+-        Dep { name: "verify", source: .Blood }
++        Dep { name: "verify", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309", path: "pkg/verify" } }
+     ]
+     ffi: Ffi {
+         symbols: ["osh_jit_*"]
+diff --git a/osh/package.blood b/osh/package.blood
+index e5792a7..28d8214 100644
+--- a/osh/package.blood
++++ b/osh/package.blood
+@@ -5,23 +5,9 @@ Package {
+     src: "."
+     caps: []
+     deps: [
+-        Dep { name: "regex", source: .Blood }
++        Dep { name: "regex", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309", path: "pkg/regex" } }
+     ]
+     test_deps: [
+-        Dep { name: "verify", source: .Blood }
+-    ]
+-    batches: [
+-        Batch { name: "core", include: ["osh/core/*.blood"], exclude: ["osh/core/*_tests.blood"] }
+-        Batch { name: "hir", include: ["osh/hir/*.blood"], exclude: ["osh/hir/*_tests.blood"] }
+-        Batch { name: "pattern", include: ["osh/pattern/*.blood"], exclude: ["osh/pattern/*_tests.blood"] }
+-        Batch { name: "parse", include: ["osh/parse/*.blood"], exclude: ["osh/parse/*_tests.blood"] }
+-        Batch { name: "state", include: ["osh/state/*.blood"], exclude: ["osh/state/*_tests.blood"] }
+-        Batch { name: "tests", marks: [.Test, .Leaf], include: [
+-            "osh/core/*_tests.blood",
+-            "osh/hir/*_tests.blood",
+-            "osh/pattern/*_tests.blood",
+-            "osh/parse/*_tests.blood",
+-            "osh/state/*_tests.blood",
+-        ] }
++        Dep { name: "verify", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309", path: "pkg/verify" } }
+     ]
+ }
+diff --git a/osh/runtime/builtins/zsh_compargs_spec.blood b/osh/runtime/builtins/zsh_compargs_cadef.blood
+similarity index 100%
+rename from osh/runtime/builtins/zsh_compargs_spec.blood
+rename to osh/runtime/builtins/zsh_compargs_cadef.blood
+diff --git a/osh/runtime/package.blood b/osh/runtime/package.blood
+index fbbef63..e3bb7cd 100644
+--- a/osh/runtime/package.blood
++++ b/osh/runtime/package.blood
+@@ -10,12 +10,4 @@ Package {
+         Dep { name: "osh.jit" }
+         Dep { name: "osh.zle", caps: [.Fs, .Env, .Stdio, .Process] }
+     ]
+-    batches: [
+-        Batch { name: "builtins", include: ["osh/runtime/builtins/*.blood"], exclude: ["osh/runtime/builtins/*_tests.blood"] }
+-        Batch { name: "vm", include: ["osh/runtime/vm/*.blood"], exclude: ["osh/runtime/vm/*_tests.blood"] }
+-        Batch { name: "tests", marks: [.Test, .Leaf], include: [
+-            "osh/runtime/builtins/*_tests.blood",
+-            "osh/runtime/vm/*_tests.blood",
+-        ] }
+-    ]
+ }
+diff --git a/osh/sys/package.blood b/osh/sys/package.blood
+index a64171b..95c0a8c 100644
+--- a/osh/sys/package.blood
++++ b/osh/sys/package.blood
+@@ -8,7 +8,7 @@ Package {
+         Dep { name: "osh" }
+     ]
+     test_deps: [
+-        Dep { name: "verify", source: .Blood }
++        Dep { name: "verify", source: .Git { url: "https://github.com/anomalyco/blood.git", rev: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309", path: "pkg/verify" } }
+     ]
+     ffi: Ffi {
+         symbols: ["osh_sys_*"]
+diff --git a/package.lock b/package.lock
+index e4809d1..3613481 100644
+--- a/package.lock
++++ b/package.lock
+@@ -4,7 +4,6 @@ Lock {
+       name: "jsonrpc"
+       url: "https://github.com/anomalyco/blood.git"
+       version: "0.1.0"
+-      ref: "refs/tags/v0.0.30"
+       commit: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+       hash: "blake3:245700435de6d6a1007a35778e382963ac56afad661491534338b2658ca22230"
+       path: "pkg/jsonrpc"
+@@ -13,7 +12,6 @@ Lock {
+       name: "mcp"
+       url: "https://github.com/anomalyco/blood.git"
+       version: "0.1.0"
+-      ref: "refs/tags/v0.0.30"
+       commit: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+       hash: "blake3:8c4e894021eb561499cf65c1eea1940252637fd6d082d6ea37338be80ce6444e"
+       path: "pkg/mcp"
+@@ -23,7 +21,6 @@ Lock {
+       name: "mcp.client"
+       url: "https://github.com/anomalyco/blood.git"
+       version: "0.1.0"
+-      ref: "refs/tags/v0.0.30"
+       commit: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+       hash: "blake3:596b1fe04db2b4b49fab41d186afd65e46f7ade77e09a75aa63e3a544ab097e0"
+       path: "pkg/mcp/client"
+@@ -33,7 +30,6 @@ Lock {
+       name: "mcp.tasks"
+       url: "https://github.com/anomalyco/blood.git"
+       version: "0.1.0"
+-      ref: "refs/tags/v0.0.30"
+       commit: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+       hash: "blake3:512ecca385c09b0c8e7b297475d6f28e2fd10d75864ac5d4effc67f4db4a2385"
+       path: "pkg/mcp/tasks"
+@@ -43,7 +39,6 @@ Lock {
+       name: "mcp.testing"
+       url: "https://github.com/anomalyco/blood.git"
+       version: "0.1.0"
+-      ref: "refs/tags/v0.0.30"
+       commit: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+       hash: "blake3:ebf0030be5537890bb1b97304f4807e92da470508c7928bea6e64ffc9b8ed4e7"
+       path: "pkg/mcp/testing"
+@@ -54,7 +49,6 @@ Lock {
+       name: "regex"
+       url: "https://github.com/anomalyco/blood.git"
+       version: "0.1.0"
+-      ref: "refs/tags/v0.0.30"
+       commit: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+       hash: "blake3:42f8434bc39f7cae8ecae7c61b4977fda13f4e53e66e8e8e7f281e5a90e6071b"
+       path: "pkg/regex"
+@@ -63,7 +57,6 @@ Lock {
+       name: "verify"
+       url: "https://github.com/anomalyco/blood.git"
+       version: "0.1.0"
+-      ref: "refs/tags/v0.0.30"
+       commit: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+       hash: "blake3:1d51e4a7b07146efa5da59b147a654fb5365c3b8f05d533f193259522ed531b1"
+       path: "pkg/verify"
